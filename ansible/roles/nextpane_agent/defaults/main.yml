@@ -6,6 +6,8 @@ nextpane_state: present
 nextpane_server_url: ""            # e.g. wss://panel.example.com/agent/ws
 # Enrollment key created in the panel (Settings > Enrollment keys). Keep it in Ansible Vault.
 nextpane_enroll_token: ""
+# Name announced at enrollment: a host imported in the panel (Hosts > Import) under that name is taken over.
+nextpane_name: "{{ inventory_hostname }}"
 # Only for a panel with a self-signed certificate (NEXTPANE_TLS=on, no certificate files): its sha256.
 nextpane_server_fingerprint: ""
 # Where releases are published.

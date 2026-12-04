@@ -50,7 +50,10 @@ fn host_summary(st: &St, id: i64, name: String, info: String, last_seen: i64) ->
     let live = st.live.lock().unwrap();
     let info: HostInfo = live.get(&id).map(|l| l.info.clone()).unwrap_or_else(|| serde_json::from_str(&info).unwrap_or_default());
     let metrics = st.history.lock().unwrap().get(&id).and_then(|q| q.back().cloned());
-    json!({ "id": id, "name": name, "online": live.contains_key(&id), "info": info, "last_seen": last_seen, "metrics": metrics })
+    let online = live.contains_key(&id);
+    drop(live);
+    let node = (!info.node.is_empty()).then(|| crate::security::node_info(st, &info.node)).flatten();
+    json!({ "id": id, "name": name, "online": online, "info": info, "last_seen": last_seen, "metrics": metrics, "updates": crate::security::stored_updates(st, id), "node": node })
 }
 
 pub async fn hosts(State(st): State<St>, _: User) -> R {
@@ -184,7 +187,7 @@ fn new_git_key(st: &St, action: &str) -> R {
     store_git_key(st, action, private, public)
 }
 
-fn store_git_key(st: &St, action: &str, private: String, public: String) -> R {
+pub(crate) fn store_git_key(st: &St, action: &str, private: String, public: String) -> R {
     {
         let db = st.db.lock().unwrap();
         let v = json!({ "public": public, "private": crypto::seal(&st.key, &private) }).to_string();
@@ -248,22 +251,43 @@ pub async fn forget_key(State(st): State<St>, _: User, Path(id): Path<i64>) -> R
 
 // ---------- apps ----------
 
+/// Two apps of a host cannot listen on the same port (the second one would crash-loop).
+fn port_free(st: &St, host: i64, spec: &AppSpec, except: i64) -> Result<(), ApiErr> {
+    let Some(port) = spec.port else { return Ok(()) };
+    let db = st.db.lock().unwrap();
+    let mut q = db.prepare("SELECT spec FROM apps WHERE host_id=?1 AND id<>?2")?;
+    let specs = q.query_map(params![host, except], |r| r.get::<_, String>(0))?;
+    for s in specs.flatten().filter_map(|s| serde_json::from_str::<AppSpec>(&s).ok()) {
+        if s.port == Some(port) {
+            return Err(bad(format!("port {port} is already used by {} on this host", s.name)));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_app(State(st): State<St>, _: User, Path(host): Path<i64>, Json(spec): Json<AppSpec>) -> R {
+    let id = insert_app(&st, host, &spec)?;
+    hub::resync(&st, host);
+    Ok(Json(json!({ "id": id })))
+}
+
+/// Validate and record a new app (the caller resyncs the host).
+pub(crate) fn insert_app(st: &St, host: i64, spec: &AppSpec) -> Result<i64, ApiErr> {
     spec.validate().map_err(bad)?;
+    port_free(st, host, spec, 0)?;
     let id = {
         let db = st.db.lock().unwrap();
         db.query_row("SELECT 1 FROM hosts WHERE id=?1", [host], |_| Ok(()))?;
         db.execute(
             "INSERT INTO apps (host_id, name, spec, webhook_secret, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![host, spec.name, serde_json::to_string(&spec).unwrap(), crypto::token(), now()],
+            params![host, spec.name, serde_json::to_string(spec).unwrap(), crypto::token(), now()],
         )
         .map_err(|_| bad(format!("an app named '{}' already exists on this host", spec.name)))?;
         let id = db.last_insert_rowid();
         audit(&db, "app.create", &spec.name);
         id
     };
-    hub::resync(&st, host);
-    Ok(Json(json!({ "id": id })))
+    Ok(id)
 }
 
 pub async fn app(State(st): State<St>, _: User, Path(id): Path<i64>) -> R {
@@ -286,11 +310,18 @@ pub async fn app(State(st): State<St>, _: User, Path(id): Path<i64>) -> R {
         })?
         .collect::<Result<_, _>>()?;
     v["deployments"] = deps.into();
+    v["audit"] = db
+        .query_row("SELECT critical, high, moderate, low, ts FROM audits WHERE app_id=?1", [id], |r| {
+            Ok(json!({ "critical": r.get::<_, i64>(0)?, "high": r.get::<_, i64>(1)?, "moderate": r.get::<_, i64>(2)?, "low": r.get::<_, i64>(3)?, "ts": r.get::<_, i64>(4)? }))
+        })
+        .optional()?
+        .into();
     let host = v["host_id"].as_i64().unwrap_or(0);
     drop(db);
     let live = st.live.lock().unwrap();
     v["online"] = live.contains_key(&host).into();
     v["host_ip"] = live.get(&host).map(|l| l.info.ip.clone()).unwrap_or_default().into();
+    v["caps"] = json!(live.get(&host).map(|l| l.info.caps.clone()).unwrap_or_default());
     drop(live);
     let has_token = crate::discord::has_token_var(&st, id); // before taking the history lock
     let name = v["spec"]["name"].as_str().unwrap_or_default().to_string();
@@ -306,6 +337,7 @@ pub async fn update_app(State(st): State<St>, _: User, Path(id): Path<i64>, Json
     let (host, old) = host_of_app(&st, id)?;
     spec.name = old.name; // the name is the on-host identity, it never changes
     spec.validate().map_err(bad)?;
+    port_free(&st, host, &spec, id)?;
     {
         let db = st.db.lock().unwrap();
         db.execute("UPDATE apps SET spec=?1 WHERE id=?2", params![serde_json::to_string(&spec).unwrap(), id])?;
@@ -349,12 +381,16 @@ pub async fn delete_app(State(st): State<St>, _: User, Path(id): Path<i64>, Quer
 }
 
 /// Record a deployment and run it in the background. Errors if the host is offline or a deploy is running.
-pub fn start_deploy(st: &St, app_id: i64, sha: Option<String>, trigger: &str) -> Result<i64, ApiErr> {
+/// `rollback` switches to a release still on the host instead of building `sha` (which is then required).
+pub fn start_deploy(st: &St, app_id: i64, sha: Option<String>, trigger: &str, rollback: bool) -> Result<i64, ApiErr> {
     let (host, spec) = host_of_app(st, app_id)?;
-    if !st.live.lock().unwrap().contains_key(&host) {
-        return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "host is offline".into()));
-    }
     let env = load_env(st, app_id)?;
+    let cmd = match (rollback, &sha) {
+        (true, Some(s)) => Command::Rollback { app: spec.clone(), env, sha: s.clone() },
+        (true, None) => return Err(bad("rollback needs a commit")),
+        (false, _) => Command::Deploy { app: spec.clone(), env, sha: sha.clone() },
+    };
+    hub::supports(st, host, &cmd)?;
     let dep = {
         let db = st.db.lock().unwrap();
         if db.query_row("SELECT 1 FROM deployments WHERE app_id=?1 AND status='running'", [app_id], |_| Ok(())).optional()?.is_some() {
@@ -362,16 +398,13 @@ pub fn start_deploy(st: &St, app_id: i64, sha: Option<String>, trigger: &str) ->
         }
         db.execute("INSERT INTO deployments (app_id, sha, trigger, status, started) VALUES (?1, ?2, ?3, 'running', ?4)", params![app_id, sha, trigger, now()])?;
         let dep = db.last_insert_rowid();
-        if let Some(s) = &sha {
-            db.execute("UPDATE apps SET last_sha=?1 WHERE id=?2", params![s, app_id])?; // never retry the same commit automatically
-        }
         audit(&db, "app.deploy", &format!("{} ({trigger})", spec.name));
         dep
     };
     let st = st.clone();
     let (name, trigger) = (spec.name.clone(), trigger.to_string());
     tokio::spawn(async move {
-        let r = hub::command(&st, host, Command::Deploy { app: spec, env, sha }, Duration::from_secs(3600)).await;
+        let r = hub::command(&st, host, cmd, Duration::from_secs(if rollback { 120 } else { 3600 })).await;
         let (status, mut log, sha) = match r {
             Ok(r) => (if r.ok { "success" } else { "failed" }, r.output, r.data),
             Err(e) => ("failed", e.1, None),
@@ -389,6 +422,9 @@ pub fn start_deploy(st: &St, app_id: i64, sha: Option<String>, trigger: &str) ->
         let at = sha.as_deref().map(|s| format!(" at {}", &s[..s.len().min(7)])).unwrap_or_default();
         let msg = format!("NextPane: deployment of {name} on {} {}{at} ({trigger})", notify::host_name(&st, host), if status == "success" { "succeeded" } else { "FAILED" });
         notify::send(&st, if status == "success" { "deploy_success" } else { "deploy_failed" }, msg);
+        if status == "success" {
+            let _ = crate::security::audit_app(&st, app_id).await; // the live dependencies changed
+        }
     });
     Ok(dep)
 }
@@ -413,15 +449,21 @@ GitLab: Preferences > SSH Keys; Gitea/Forgejo: Settings > SSH / GPG Keys), or im
 has (Settings > Deploy key > Use my own key). Keys in the host's \"SSH keys\" tab only allow logging into the host, git does not use them.\n")
 }
 
-/// Auto-deploy: the agent reports the branch head; deploy when it moved.
+/// Auto-deploy: the agent reports the branch head; deploy when it moved since the last head we acted
+/// on. Comparing with the head (not the deployed commit) keeps a rollback in place until the next push.
 pub fn on_head(st: &St, host: i64, app: &str, sha: &str) {
-    let row: Option<(i64, String, Option<String>)> =
-        st.db.lock().unwrap().query_row("SELECT id, spec, last_sha FROM apps WHERE host_id=?1 AND name=?2", params![host, app], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok();
-    let Some((id, spec, last)) = row else { return };
+    let row: Option<(i64, String, Option<String>, Option<String>)> = st.db.lock().unwrap()
+        .query_row("SELECT id, spec, last_sha, last_head FROM apps WHERE host_id=?1 AND name=?2", params![host, app], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .ok();
+    let Some((id, spec, last, head)) = row else { return };
     let auto = serde_json::from_str::<AppSpec>(&spec).is_ok_and(|s| s.auto_deploy);
-    if auto && last.as_deref() != Some(sha) {
-        let _ = start_deploy(st, id, Some(sha.to_string()), "auto (new commit)");
+    if !auto || head.as_deref() == Some(sha) {
+        return;
     }
+    if last.as_deref() != Some(sha) && start_deploy(st, id, Some(sha.to_string()), "auto (new commit)", false).is_err() {
+        return; // busy or offline: try again at the next poll
+    }
+    st.db.lock().unwrap().execute("UPDATE apps SET last_head=?1 WHERE id=?2", params![sha, id]).ok();
 }
 
 #[derive(Deserialize, Default)]
@@ -431,7 +473,13 @@ pub struct DeployReq {
 
 pub async fn deploy(State(st): State<St>, _: User, Path(id): Path<i64>, body: Option<Json<DeployReq>>) -> R {
     let sha = body.and_then(|b| b.0.sha).filter(|s| !s.is_empty());
-    let dep = start_deploy(&st, id, sha, "manual")?;
+    let dep = start_deploy(&st, id, sha, "manual", false)?;
+    Ok(Json(json!({ "deployment": dep })))
+}
+
+/// Instant rollback to a release that is still on the host.
+pub async fn rollback(State(st): State<St>, _: User, Path(id): Path<i64>, Json(r): Json<DeployReq>) -> R {
+    let dep = start_deploy(&st, id, r.sha.filter(|s| !s.is_empty()), "rollback", true)?;
     Ok(Json(json!({ "deployment": dep })))
 }
 
@@ -447,7 +495,7 @@ pub async fn webhook(State(st): State<St>, Path((id, secret)): Path<(i64, String
             return Ok((StatusCode::OK, Json(json!({ "skipped": format!("push to {r}, app tracks {}", spec.branch) }))));
         }
     }
-    let dep = start_deploy(&st, id, None, "webhook")?;
+    let dep = start_deploy(&st, id, None, "webhook", false)?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "deployment": dep }))))
 }
 
@@ -500,25 +548,31 @@ pub async fn deployment(State(st): State<St>, _: User, Path(id): Path<i64>) -> R
 
 /// Every app of every host, with live status, for the Apps page and the command palette.
 pub async fn all_apps(State(st): State<St>, _: User) -> R {
-    type Row = (i64, i64, String, String, Option<String>, Option<String>, Option<i64>);
+    type Row = (i64, i64, String, String, Option<String>, Option<String>, Option<i64>, Option<[i64; 4]>);
     let rows: Vec<Row> = {
         let db = st.db.lock().unwrap();
         let mut q = db.prepare(
-            "SELECT a.id, a.host_id, h.name, a.spec, a.last_sha, d.status, d.started FROM apps a JOIN hosts h ON h.id=a.host_id
-             LEFT JOIN deployments d ON d.id = (SELECT MAX(id) FROM deployments WHERE app_id=a.id) ORDER BY a.name, h.name",
+            "SELECT a.id, a.host_id, h.name, a.spec, a.last_sha, d.status, d.started, u.critical, u.high, u.moderate, u.low FROM apps a JOIN hosts h ON h.id=a.host_id
+             LEFT JOIN deployments d ON d.id = (SELECT MAX(id) FROM deployments WHERE app_id=a.id) LEFT JOIN audits u ON u.app_id=a.id ORDER BY a.name, h.name",
         )?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?;
+        let rows = q
+            .query_map([], |r| {
+                let audit = r.get::<_, Option<i64>>(7)?.map(|c| Ok::<_, rusqlite::Error>([c, r.get(8)?, r.get(9)?, r.get(10)?])).transpose()?;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, audit))
+            })?
+            .collect::<Result<_, _>>()?;
         rows
     };
     let live = st.live.lock().unwrap();
     let hist = st.history.lock().unwrap();
     let apps: Vec<Value> = rows
         .into_iter()
-        .map(|(id, host_id, host_name, spec, sha, status, started)| {
+        .map(|(id, host_id, host_name, spec, sha, status, started, audit)| {
             let spec: Value = serde_json::from_str(&spec).unwrap_or_default();
             let online = live.contains_key(&host_id);
             let metrics = hist.get(&host_id).and_then(|q| q.back()).filter(|_| online).and_then(|m| m.apps.iter().find(|a| Some(a.name.as_str()) == spec["name"].as_str()).cloned());
-            json!({ "id": id, "host_id": host_id, "host_name": host_name, "online": online, "spec": spec, "last_sha": sha, "last_status": status, "last_deploy": started, "metrics": metrics })
+            let audit = audit.map(|[critical, high, moderate, low]| json!({ "critical": critical, "high": high, "moderate": moderate, "low": low }));
+            json!({ "id": id, "host_id": host_id, "host_name": host_name, "online": online, "spec": spec, "last_sha": sha, "last_status": status, "last_deploy": started, "metrics": metrics, "audit": audit })
         })
         .collect();
     Ok(Json(json!({ "apps": apps })))
@@ -562,21 +616,25 @@ pub struct EnvPut {
 }
 
 pub async fn put_env(State(st): State<St>, _: User, Path(id): Path<i64>, Json(p): Json<EnvPut>) -> R {
-    validate_env(&p.vars).map_err(bad)?;
-    let (_, spec) = host_of_app(&st, id)?;
-    {
-        let mut db = st.db.lock().unwrap();
-        let tx = db.transaction()?;
-        tx.execute("DELETE FROM env WHERE app_id=?1", [id])?;
-        for v in &p.vars {
-            tx.execute("INSERT INTO env (app_id, key, value) VALUES (?1, ?2, ?3)", params![id, v.key, crypto::seal(&st.key, &v.value)])
-                .map_err(|_| bad(format!("duplicate variable {}", v.key)))?;
-        }
-        tx.commit()?;
-        let keys: Vec<&str> = p.vars.iter().map(|v| v.key.as_str()).collect();
-        audit(&db, "env.update", &format!("{}: {}", spec.name, keys.join(", ")));
-    }
+    store_env(&st, id, &p.vars)?;
     if p.apply { configure(&st, id).await } else { ok() }
+}
+
+/// Replace the app's variables (encrypted), audit-logged by key name.
+pub(crate) fn store_env(st: &St, id: i64, vars: &[EnvVar]) -> Result<(), ApiErr> {
+    validate_env(vars).map_err(bad)?;
+    let (_, spec) = host_of_app(st, id)?;
+    let mut db = st.db.lock().unwrap();
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM env WHERE app_id=?1", [id])?;
+    for v in vars {
+        tx.execute("INSERT INTO env (app_id, key, value) VALUES (?1, ?2, ?3)", params![id, v.key, crypto::seal(&st.key, &v.value)])
+            .map_err(|_| bad(format!("duplicate variable {}", v.key)))?;
+    }
+    tx.commit()?;
+    let keys: Vec<&str> = vars.iter().map(|v| v.key.as_str()).collect();
+    audit(&db, "env.update", &format!("{}: {}", spec.name, keys.join(", ")));
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -587,13 +645,18 @@ pub struct ExportReq {
 }
 
 /// Export requires the admin password again. With a passphrase the file is encrypted (OpenSSL format).
-pub async fn export_env(State(st): State<St>, User(uid): User, Path(id): Path<i64>, Json(r): Json<ExportReq>) -> R {
-    let st2 = st.clone();
-    let pw = r.password.clone();
+/// Secrets leave the panel only after the admin password is typed again.
+pub(crate) async fn require_password(st: &St, uid: i64, pw: &str) -> Result<(), ApiErr> {
+    let (st2, pw) = (st.clone(), pw.to_string());
     if !tokio::task::spawn_blocking(move || verify_password(&st2, uid, &pw)).await.unwrap_or(false) {
         tokio::time::sleep(Duration::from_secs(1)).await;
         return Err(ApiErr(StatusCode::FORBIDDEN, "wrong password".into()));
     }
+    Ok(())
+}
+
+pub async fn export_env(State(st): State<St>, User(uid): User, Path(id): Path<i64>, Json(r): Json<ExportReq>) -> R {
+    require_password(&st, uid, &r.password).await?;
     let (_, spec) = host_of_app(&st, id)?;
     let body: String = load_env(&st, id)?.iter().map(|v| format!("{}=\"{}\"\n", v.key, v.value.replace('\\', "\\\\").replace('"', "\\\""))).collect();
     let encrypted = !r.passphrase.is_empty();

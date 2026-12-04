@@ -285,6 +285,24 @@ sudo systemctl restart nextpane-agent
 
 Use the Ansible role: see [Ansible](ansible.md).
 
+**Hosts › Import hosts** creates hosts in advance from a list of names, a CSV (first column) or an
+Ansible INI inventory. They show as *waiting for their agent*, and their apps can already be created.
+The first agent that enrolls announcing one of these names takes the host over: the name is
+`NEXTPANE_NAME` (installer variable, or `nextpane_name` in Ansible, default the inventory name), else
+the machine hostname. The dialog prints a matching Ansible inventory and install command.
+
+### Moving to a new panel
+
+*Settings › Backup & migration › Export* writes one encrypted file (password re-entry, passphrase of
+12+ characters, OpenSSL AES-256-CBC like env exports) with the hosts, their SSH keys, apps with their
+settings and environment variables, the SSH key library, the shared deploy key and notifications.
+*Import* on the new panel merges it: missing hosts are created and wait for their agent, apps that
+already exist are skipped, the deploy key and notifications are taken only when the panel has none.
+Then reinstall the agents pointing at the new panel (`NEXTPANE_NAME` = the host name) and deploy.
+
+Deployment history, metrics and the audit log are not in this file: to restore a panel as it was, back
+up `nextpane.db` and `secret.key` instead.
+
 ### What the install does
 
 | Item | Purpose |

@@ -22,12 +22,25 @@ CREATE TABLE IF NOT EXISTS deployments (
   status TEXT NOT NULL, log TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL, finished INTEGER);
 CREATE INDEX IF NOT EXISTS deployments_app ON deployments (app_id, id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audits (
+  app_id INTEGER PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE, ts INTEGER NOT NULL, report TEXT NOT NULL,
+  critical INTEGER NOT NULL DEFAULT 0, high INTEGER NOT NULL DEFAULT 0, moderate INTEGER NOT NULL DEFAULT 0, low INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
 ";
+
+/// Columns added after the first release (re-running one fails with "duplicate column", ignored).
+const MIGRATIONS: &[&str] = &["ALTER TABLE apps ADD COLUMN last_head TEXT", "ALTER TABLE hosts ADD COLUMN updates TEXT"];
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch(SCHEMA)?;
+    for m in MIGRATIONS {
+        if let Err(e) = c.execute(m, []) {
+            if !e.to_string().contains("duplicate column") {
+                return Err(e);
+            }
+        }
+    }
     // A restart interrupts any deployment that was waiting on an agent.
     c.execute("UPDATE deployments SET status='failed', log=log || '\ninterrupted: server restarted', finished=?1 WHERE status='running'", params![crate::now()])?;
     c.execute("DELETE FROM sessions WHERE expires < ?1", params![crate::now()])?;

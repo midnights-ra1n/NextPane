@@ -3,6 +3,22 @@
 An **app** is a Node.js project from a Git repository, deployed on one host and run as a systemd
 service. Create one from a host page: **New app**.
 
+## Importing an existing app
+
+An app already running on a host outside NextPane (PM2, a systemd service, or a Git checkout in
+`/var/www`, `/srv`, `/opt` or a home folder) can be taken over: host page › **Find existing apps**.
+
+The agent lists what it finds: folder, Git remote, branch, port, start command, package manager,
+framework and whether it runs. **Import…** opens the usual app form pre-filled. Optionally the app's
+environment variables are imported too: those of the PM2 process or systemd unit, plus its `.env`
+file (the process wins). Their values never go through the browser: the panel asks the agent for them
+again when you confirm, and stores them encrypted like any other variable.
+
+NextPane deploys from Git, so a folder without a remote needs a repository URL. The old process is left
+alone: stop it (the dialog shows the command, e.g. `pm2 delete shop && pm2 save` or
+`systemctl disable --now legacy-api.service`), then deploy. Data the app writes in its folder (uploads,
+SQLite) must be copied to the new app's persistent paths by hand.
+
 ## Settings
 
 | Field | Default | Notes |
@@ -10,13 +26,16 @@ service. Create one from a host page: **New app**.
 | Name | — | 1–24 chars, `a-z 0-9 -`. Used for the unit (`nextpane-app-<name>`) and folders. Cannot change later. |
 | Git repository | — | Any URL `git` understands: `https://…`, `git@host:org/repo.git`, `ssh://…`. |
 | Branch | `main` | Deployed branch, also used to filter webhooks. |
-| Port | `3000` | Exported to the app as `PORT`. |
+| Port | `3000` | Exported to the app as `PORT`. Two apps of the same host cannot use the same port. |
 | Install command | auto | See *Build pipeline*. |
 | Build command | auto | See *Build pipeline*. |
 | Start command | auto | `<pm> start` when `package.json` has a `start` script, else the framework's server (see *Frameworks*). Run with `/bin/sh -c`, so `node server.js`, `npx next start -p $PORT`… work. |
 | CPU limit | none | systemd `CPUQuota`, in % of one core (`150` = 1.5 cores). |
 | Memory limit | none | systemd `MemoryMax`, in MB. Exceeding it gets the app OOM-killed and restarted. |
+| Release command | none | Runs after the build, before the new release starts (see *Build pipeline*). |
 | Cache paths | `.next/cache` | Paths relative to the release, wiped by **Clear cache**. |
+| Persistent paths | none | Paths relative to the release kept across deploys (see *Persistent paths*). |
+| Block deploys on | never | Audit gate: fail the deploy when a dependency has a known vulnerability of this severity or worse (see *Dependency security*). |
 | Auto-deploy | on | Deploy every new commit of the branch. |
 
 Saving the settings rewrites the unit and restarts the app if it is running.
@@ -26,7 +45,8 @@ Saving the settings rewrites the unit and restarts the app if it is running.
 A deployment runs on the host, step by step, and its full log is kept in the panel:
 
 1. **Fetch**: `git fetch` into a bare mirror (`apps/<app>/repo.git`), as the `nextpane` user.
-2. **Checkout** the commit into a new release folder `apps/<app>/releases/<time>-<sha>`.
+2. **Checkout** the commit into a new release folder `apps/<app>/releases/<time>-<sha>`, then link
+   the persistent paths into it.
 3. **Install** dependencies. Auto-detected from the lockfile:
 
    | Lockfile | Install | Build | Start |
@@ -46,9 +66,12 @@ A deployment runs on the host, step by step, and its full log is kept in the pan
    If systemd cannot start a build step because it is reloading (typically while a package update
    finishes), the step is retried up to 3 times. The first check for new commits happens one poll
    interval after the agent connects.
-5. **Switch**: the `current` symlink atomically points to the new release, the unit is (re)written and
+5. **Release command** (optional, e.g. `npx prisma migrate deploy`): runs in the new release like
+   the build, while the previous release still serves traffic. If it fails, the deploy stops there.
+   Write migrations that the previous version can live with for those few seconds.
+6. **Switch**: the `current` symlink atomically points to the new release, the unit is (re)written and
    the app restarted.
-6. **Cleanup**: only the 3 newest releases are kept. Firewall rules are re-applied.
+7. **Cleanup**: only the 3 newest releases are kept. Firewall rules are re-applied.
 
 If any step fails, the previous release keeps running untouched.
 
@@ -141,7 +164,50 @@ Two complementary mechanisms, both provider-agnostic:
   The secret is in the URL, so no provider-specific signature is needed.
 
 Manual deploys: **Deploy** button, or `POST /api/apps/<id>/deploy` with `{"sha": "<commit>"}` for a
-specific commit (e.g. a rollback).
+specific commit.
+
+Auto-deploy reacts to the branch head **moving**: after a rollback or a redeploy of an older commit,
+the app stays on that commit until the next push.
+
+## Rollbacks
+
+The 3 newest releases stay on the host. In *App › Deployments*, a successful deployment whose
+release is still there has a **Rollback** button: `current` switches back to that folder and the app
+restarts, without fetching or building (a second or two). The live release is marked `live`. Older
+commits show **Redeploy** instead, which builds them again. The release command is not run on
+rollback: roll the database back yourself if a migration has to be undone.
+API: `POST /api/apps/<id>/rollback` with `{"sha": "<commit>"}`.
+
+## Persistent paths
+
+Each deploy is a fresh checkout, so files an app writes into its folder (uploads, a SQLite database,
+`data/`…) would be left behind in the old release. List those paths in *Persistent paths*: they live in
+`apps/<app>/shared/<path>` and every release gets a symlink to them. On the first deploy, what the
+repository has at that path (file or directory) seeds the shared copy; otherwise an empty directory
+is created. `node_modules` cannot be shared. Deleting the app deletes its persistent data too: back it up.
+
+## Dependency security
+
+*App › Security* lists the known vulnerabilities of the **live release** and its direct dependencies.
+
+- **How:** the agent walks the release's `node_modules` (npm, pnpm, Yarn 1/berry with node_modules,
+  bun), collects every installed `package@version`, direct and transitive, and sends that list to the
+  npm registry's bulk advisory endpoint, the database behind `npm audit` (GitHub Advisory Database).
+  It does not run the package manager, so the result is the same whatever the lockfile. Only package
+  names and versions leave the host. Yarn Plug'n'Play (no `node_modules`) is not supported.
+- **When:** after every successful deploy, once a day, and with *Scan now*. A scan that cannot reach
+  the registry keeps the previous result. New critical or high vulnerabilities send the `security`
+  notification.
+- **Dependencies:** each `package.json` dependency with the range asked, the version installed and the
+  latest on npm (*update* within the major version, *major update*, *deprecated*). The tab gives the
+  command for the non-breaking updates.
+- **Updating:** the panel never edits the host's `node_modules` (the next deploy would undo it, and the
+  repository would not know). Update in the repository, commit the lockfile, push: auto-deploy does
+  the rest. [Renovate](https://docs.renovatebot.com/) or Dependabot can open these pull requests for you.
+- **Audit gate** (*Settings › Block deploys on*): after the install step, the deploy stops if a
+  vulnerability at that severity or worse is found; the previous release keeps running and the log lists
+  the advisories. If the registry cannot be reached, the deploy goes on with a warning: an outage of the
+  registry must not block every deploy.
 
 ## Environment variables
 

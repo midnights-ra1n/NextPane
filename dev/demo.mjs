@@ -13,11 +13,19 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const DATA = fileURLToPath(new URL('./.demo-data', import.meta.url));
 const USER = 'admin', PASS = 'nextpane-demo';
 const GiB = 1024 ** 3, MiB = 1024 ** 2;
+const CAPS = ['rollback', 'release_cmd', 'shared_paths', 'audit', 'audit_gate', 'host_updates', 'discover'];
+const DEPS = { next: ['^15.0.0', '15.0.3'], react: ['^19.0.0', '19.0.0'], 'react-dom': ['^19.0.0', '19.0.0'], lodash: ['^4.17.15', '4.17.20'], zod: ['^3.23.0', '3.23.8'], typescript: ['^5.4.0', '5.4.5', true], eslint: ['^8.57.0', '8.57.0', true] };
+const VULNS = [
+  { name: 'next', version: '15.0.3', id: 1103907, url: 'https://github.com/advisories/GHSA-f82v-jwr5-mffw', title: 'Authorization Bypass in Next.js Middleware', severity: 'critical', range: '>=15.0.0 <15.2.3' },
+  { name: 'lodash', version: '4.17.20', id: 1106913, url: 'https://github.com/advisories/GHSA-35jh-r3h4-6jhm', title: 'Command Injection in lodash', severity: 'high', range: '<4.17.21' },
+  { name: 'cross-spawn', version: '7.0.3', id: 1100563, url: 'https://github.com/advisories/GHSA-3xgq-45jj-v275', title: 'Regular Expression Denial of Service (ReDoS) in cross-spawn', severity: 'high', range: '>=7.0.0 <7.0.5' },
+  { name: 'nanoid', version: '3.3.7', id: 1101163, url: 'https://github.com/advisories/GHSA-mwcw-c2x4-8c55', title: 'Predictable results in nanoid generation when given non-integer values', severity: 'moderate', range: '<3.3.8' },
+]; // what a current agent announces (crates/proto CAPS)
 
 const HOSTS = [
   { id: 1, hostname: 'web-paris-1', os: 'Debian GNU/Linux 12 (bookworm)', kernel: '6.1.0-28-amd64', arch: 'x86_64', cpus: 4, mem: 8 * GiB, disk: 160e9, firewall: 'ufw', install: 'deb', version: '0.1.0', sys: 6 },
   { id: 2, hostname: 'web-paris-2', os: 'Ubuntu 24.04.1 LTS', kernel: '6.8.0-49-generic', arch: 'x86_64', cpus: 2, mem: 4 * GiB, disk: 80e9, firewall: 'nftables', install: 'deb', version: '0.0.9', sys: 9 },
-  { id: 3, hostname: 'api-fra-1', os: 'AlmaLinux 9.5 (Teal Serval)', kernel: '5.14.0-503.el9.aarch64', arch: 'aarch64', cpus: 8, mem: 16 * GiB, disk: 320e9, firewall: 'firewalld', install: 'rpm', version: '0.1.0', sys: 4 },
+  { id: 3, hostname: 'api-fra-1', node: 'v18.20.4', os: 'AlmaLinux 9.5 (Teal Serval)', kernel: '5.14.0-503.el9.aarch64', arch: 'aarch64', cpus: 8, mem: 16 * GiB, disk: 320e9, firewall: 'firewalld', install: 'rpm', version: '0.1.0', sys: 4 },
   { id: 4, hostname: 'staging-1', os: 'Rocky Linux 9.4 (Blue Onyx)', kernel: '5.14.0-427.el9.x86_64', arch: 'x86_64', cpus: 2, mem: 2 * GiB, disk: 40e9, firewall: 'iptables', install: 'rpm', version: '0.1.0', sys: 3, goesOffline: true },
 ];
 
@@ -104,7 +112,7 @@ class SimHost {
     if (this.secret) headers['x-host-secret'] = this.secret;
     const ws = (this.ws = new WebSocket(`ws://127.0.0.1:${PORT}/agent/ws`, { headers }));
     ws.onopen = () => {
-      this.send({ t: 'hello', version: this.version, hostname: this.hostname, os: this.os, kernel: this.kernel, arch: this.arch, cpus: this.cpus, mem_total: this.mem, firewall: this.firewall, install: this.install });
+      this.send({ t: 'hello', version: this.version, hostname: this.hostname, os: this.os, kernel: this.kernel, arch: this.arch, cpus: this.cpus, mem_total: this.mem, firewall: this.firewall, install: this.install, caps: this.version === '0.0.9' ? [] : CAPS, node: this.node || 'v22.11.0' });
       this.schedule();
     };
     ws.onmessage = (e) => this.onMessage(JSON.parse(e.data));
@@ -124,7 +132,7 @@ class SimHost {
   }
 
   app(spec) {
-    if (!this.apps.has(spec.name)) this.apps.set(spec.name, { spec, running: false, deployed: null, remote: sha(), cpu: rand(1, 15), mem: rand(80, 300) * MiB, disk: 0 });
+    if (!this.apps.has(spec.name)) this.apps.set(spec.name, { spec, running: false, deployed: null, remote: sha(), cpu: rand(1, 15), mem: rand(80, 300) * MiB, disk: 0, releases: [], restarts: 0 });
     const a = this.apps.get(spec.name);
     a.spec = spec;
     return a;
@@ -147,6 +155,34 @@ class SimHost {
     const a = c.app && typeof c.app === 'object' ? this.app(c.app) : this.apps.get(c.app);
     switch (c.kind) {
       case 'deploy': return this.deploy(a, c, reply);
+      case 'audit': {
+        await sleep(1500);
+        if (!a?.deployed) return reply(false, `${c.app} is not deployed yet`);
+        const vulns = a.spec.name === 'docs' ? [] : VULNS.slice(0, a.spec.name === 'api' ? 4 : 2);
+        const direct = Object.fromEntries(Object.entries(DEPS).map(([n, [wanted, installed, dev]]) => [n, { wanted, installed, dev: !!dev }]));
+        return reply(true, `${Math.floor(rand(400, 900))} packages audited\n`, JSON.stringify({ packages: Math.floor(rand(400, 900)), vulns, direct, pm: a.spec.name === 'blog' ? 'pnpm' : 'npm' }));
+      }
+      case 'discover': {
+        await sleep(1200);
+        const f = (o) => ({ framework: null, running: true, user: 'deploy', pm: 'npm', branch: 'main', port: null, start_cmd: '', process: '', stop_hint: '', env: [], ...o });
+        return reply(true, '', JSON.stringify(this.id !== 1 ? [] : [
+          f({ source: 'pm2', name: 'shop', process: 'shop', dir: '/home/deploy/shop', repo: 'git@github.com:acme/shop.git', port: 4000, start_cmd: 'node server.js', framework: 'Express', stop_hint: 'sudo -u deploy pm2 delete shop && sudo -u deploy pm2 save',
+            env: [{ key: 'DATABASE_URL', value: 'postgres://shop:s3cret@db/shop' }, { key: 'STRIPE_KEY', value: 'sk_test_123' }, { key: 'SESSION_SECRET', value: 'abc' }] }),
+          f({ source: 'systemd', name: 'legacy-api', process: 'legacy-api', dir: '/srv/legacy-api', repo: 'https://gitlab.com/acme/legacy-api.git', branch: 'master', port: 8081, start_cmd: 'node dist/index.js', user: 'www-data', stop_hint: 'systemctl disable --now legacy-api.service', env: [{ key: 'API_TOKEN', value: 'xyz' }] }),
+          f({ source: 'folder', name: 'landing', dir: '/var/www/landing', repo: '', running: false, pm: 'pnpm', framework: 'Astro' }),
+        ]));
+      }
+      case 'host_updates': {
+        await sleep(800);
+        const security = this.install === 'deb' ? 3 : 0;
+        return reply(true, '', JSON.stringify({ manager: this.install === 'deb' ? 'apt' : 'dnf', total: 12, security, packages: ['openssl', 'libssl3', 'linux-image-amd64'].slice(0, security) }));
+      }
+      case 'rollback': {
+        await sleep(900);
+        if (!a.releases.includes(c.sha.slice(0, 12))) return reply(false, `release ${c.sha.slice(0, 12)} is no longer on the host: redeploy that commit instead`);
+        a.deployed = c.sha; a.running = true;
+        return reply(true, `$ switch to release ${c.sha.slice(0, 12)}\n\nrolled back ${a.spec.name} to ${c.sha.slice(0, 12)}\n`, c.sha);
+      }
       case 'configure': return reply(true, `configuration applied\nfirewall (${this.firewall}): ${a.spec.firewall.length} rule(s) applied\n`);
       case 'action':
         await sleep(600);
@@ -189,7 +225,14 @@ class SimHost {
     }
     out += s.name === 'api' || s.name === 'worker' ? '> tsc -p .\n' : `> next build\n\n   ▲ Next.js 15.1.0\n\n   Creating an optimized production build ...\n ✓ Compiled successfully\n ✓ Generating static pages (${Math.floor(rand(8, 40))}/${Math.floor(rand(40, 60))})\n\nRoute (app)                              Size     First Load JS\n┌ ○ /                                    5.2 kB          110 kB\n└ ○ /_not-found                          979 B           106 kB\n`;
     await sleep(rand(2500, 5000));
-    a.deployed = target; a.remote = target; a.running = true;
+    if (s.audit_gate) {
+      const hit = VULNS.slice(0, 2).filter((v) => ['low', 'moderate', 'high', 'critical'].indexOf(v.severity) >= ['low', 'moderate', 'high', 'critical'].indexOf(s.audit_gate));
+      out += `\n$ audit (block at ${s.audit_gate} or worse)\n${hit.map((v) => `  ${v.severity} ${v.name}@${v.version}: ${v.title} (${v.url})\n`).join('')}`;
+      if (hit.length) return reply(false, `${out}\nerror: ${hit.length} known vulnerabilities at '${s.audit_gate}' or worse: deploy blocked by the audit gate`);
+    }
+    if (s.release_cmd) out += `\nrelease command (the previous release is still serving):\n$ ${s.release_cmd}\nAll migrations have been successfully applied.\n`;
+    a.deployed = target; a.remote = target; a.running = true; a.restarts = 0;
+    a.releases = [target.slice(0, 12), ...a.releases.filter((r) => r !== target.slice(0, 12))].slice(0, 3);
     a.disk = rand(150, 700) * MiB;
     out += `\nstarted ${s.name} at ${target.slice(0, 12)}\nfirewall (${this.firewall}): ${s.firewall.length} rule(s) applied\n`;
     reply(true, out, target);
@@ -228,6 +271,8 @@ class SimHost {
       }
       const m = { name: a.spec.name, running: a.running, cpu: a.running ? a.cpu / this.cpus : 0, mem: a.running ? Math.round(a.mem) : 0, disk: Math.round(a.disk) };
       if (a.spec.name === 'discord-bot' && a.deployed) m.discord_js = '14.16.3';
+      if (a.deployed && CAPS.length && this.version !== '0.0.9') Object.assign(m, { release: a.deployed.slice(0, 12), releases: a.releases, restarts: a.restarts, last_exit: a.restarts ? 'oom-kill' : 'success' });
+      if (a.spec.name === 'api' && a.running && Math.random() < 0.01) a.restarts++; // occasional OOM kill
       return m;
     });
     const appCpu = apps.reduce((s, x) => s + x.cpu, 0), appMem = apps.reduce((s, x) => s + x.mem, 0), appDisk = apps.reduce((s, x) => s + x.disk, 0);

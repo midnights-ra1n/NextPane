@@ -147,6 +147,16 @@ pub fn openssl_enc(pass: &str, data: &[u8]) -> String {
     B64.encode([b"Salted__".as_slice(), &salt, &ct].concat())
 }
 
+/// Reverse of `openssl_enc`. None for a wrong passphrase (bad padding) or a damaged file.
+pub fn openssl_dec(pass: &str, b64: &str) -> Option<Vec<u8>> {
+    use cbc::cipher::BlockDecryptMut;
+    let raw = B64.decode(b64.split_whitespace().collect::<String>()).ok()?;
+    let rest = raw.strip_prefix(b"Salted__".as_slice()).filter(|r| r.len() > 8)?;
+    let mut kiv = [0u8; 48];
+    pbkdf2::pbkdf2_hmac::<Sha256>(pass.as_bytes(), &rest[..8], EXPORT_ITER, &mut kiv);
+    cbc::Decryptor::<aes::Aes256>::new(kiv[..32].into(), kiv[32..].into()).decrypt_padded_vec_mut::<Pkcs7>(&rest[8..]).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +225,7 @@ mod tests {
         pbkdf2::pbkdf2_hmac::<Sha256>(b"pw", &out[8..16], EXPORT_ITER, &mut kiv);
         let pt = cbc::Decryptor::<aes::Aes256>::new(kiv[..32].into(), kiv[32..].into()).decrypt_padded_vec_mut::<Pkcs7>(&out[16..]).unwrap();
         assert_eq!(pt, b"A=1\n");
+        assert_eq!(openssl_dec("pw", &openssl_enc("pw", b"hello")).as_deref(), Some(b"hello".as_slice()));
+        assert_ne!(openssl_dec("nope", &openssl_enc("pw", b"hello")).as_deref(), Some(b"hello".as_slice()));
     }
 }

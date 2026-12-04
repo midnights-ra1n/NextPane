@@ -38,14 +38,18 @@ GET /agent/ws
 X-Machine-Id: <contents of /etc/machine-id>
 Authorization: Bearer npk_…        (first connection only)
 X-Host-Secret: <secret>            (after enrollment)
+X-Host-Name: <NEXTPANE_NAME or hostname>
 ```
+
+At enrollment, a host created in advance (*Import hosts*, configuration import) with that name is
+taken over instead of creating a new one.
 
 ### Agent → server
 
 | `t` | Payload | When |
 |---|---|---|
-| `hello` | version, hostname, os, kernel, arch, cpus, mem_total, firewall backend, install method | First frame |
-| `metrics` | host cpu/load/mem/swap/disk/net/uptime + per-app cpu/mem/disk/running | Every `metrics_interval` |
+| `hello` | version, hostname, os, kernel, arch, cpus, mem_total, firewall backend, install method, `caps` | First frame |
+| `metrics` | host cpu/load/mem/swap/disk/net/uptime + per-app cpu/mem/disk/running, live and kept releases, crash restarts | Every `metrics_interval` |
 | `head` | `{app, sha}` | Every `poll_interval`, for auto-deploy apps |
 | `result` | `{id, ok, output, data}` | Answer to a `cmd` |
 
@@ -55,7 +59,7 @@ X-Host-Secret: <secret>            (after enrollment)
 |---|---|
 | `welcome` | `{host_secret}`, first enrollment only |
 | `sync` | Desired state: every app spec, SSH keys, intervals. Sent after each connection and after changes. |
-| `cmd` | `{id, cmd}` where `cmd.kind` is one of: `deploy`, `configure`, `action` (start/stop/restart), `remove`, `clear_cache`, `logs`, `deploy_key`, `ssh_keys`, `self_update` |
+| `cmd` | `{id, cmd}` where `cmd.kind` is one of: `deploy`, `configure`, `action` (start/stop/restart), `remove`, `clear_cache`, `logs`, `deploy_key`, `ssh_keys`, `self_update`, `rollback`, `audit`, `host_updates`, `discover` |
 
 Example:
 
@@ -63,6 +67,14 @@ Example:
 {"t":"cmd","id":42,"cmd":{"kind":"deploy","app":{"name":"web","repo":"git@github.com:me/web.git","branch":"main","port":3000,"memory_mb":512,"cache_paths":[".next/cache"],"auto_deploy":true,"firewall":[]},"env":[{"key":"DATABASE_URL","value":"…"}],"sha":null}}
 {"t":"result","id":42,"ok":true,"output":"…build log…","data":"3f9c2e…"}
 ```
+
+### Compatibility
+
+An agent ignores a command it does not know, and fields it does not know. So that an old agent never
+silently skips part of a deploy, it announces in `hello.caps` the features added after the first
+release (`rollback`, `release_cmd`, `shared_paths`, `audit`, `audit_gate`, `host_updates`, `discover`…, `CAPS` in
+`crates/proto`). The panel refuses a
+command that needs a capability the host's agent lacks and asks to update the agent.
 
 ### Bandwidth
 

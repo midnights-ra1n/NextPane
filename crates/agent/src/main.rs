@@ -1,9 +1,11 @@
 //! NextPane agent: one outbound WebSocket to the server, everything else is local.
 
 mod apps;
+mod discover;
 mod firewall;
 mod metrics;
 mod pinned;
+mod security;
 mod update;
 
 use futures_util::{SinkExt, StreamExt};
@@ -63,6 +65,11 @@ async fn session(server: &str) -> Result<(), Error> {
             h.insert("authorization", format!("Bearer {t}").parse()?);
         }
     }
+    // Lets the panel attach a first enrollment to a host imported in advance under that name.
+    let name = std::env::var("NEXTPANE_NAME").ok().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| read("/proc/sys/kernel/hostname"));
+    if let Ok(v) = name.trim().parse() {
+        h.insert("x-host-name", v);
+    }
     if let Ok(s) = fs::read_to_string(format!("{STATE}/host.secret")) {
         h.insert("x-host-secret", s.trim().parse()?);
     }
@@ -84,6 +91,7 @@ async fn session(server: &str) -> Result<(), Error> {
     let mut apps: Vec<AppSpec> = vec![];
     let mut collector = metrics::Collector::default();
     let mut disk_at = Instant::now() - Duration::from_secs(3600);
+    let mut units_at = disk_at;
     let mut metrics_tick = interval(Duration::from_secs(10));
     // Not right after connecting: an agent update may still be finishing (rpm reloads systemd at the end).
     let mut poll_tick = interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
@@ -131,6 +139,11 @@ async fn session(server: &str) -> Result<(), Error> {
                     let (n, d) = (names.clone(), collector.disk.clone());
                     spawn_blocking(move || metrics::refresh_disk(&n, &d));
                 }
+                if units_at.elapsed() > Duration::from_secs(60) {
+                    units_at = Instant::now();
+                    let (n, u) = (names.clone(), collector.units.clone());
+                    spawn_blocking(move || metrics::refresh_units(&n, &u));
+                }
                 let m = collector.sample(&names);
                 sink.send(Message::text(serde_json::to_string(&AgentMsg::Metrics(m))?)).await?;
             }
@@ -177,6 +190,9 @@ fn host_info() -> HostInfo {
         firewall: firewall::backend().into(),
         install: install_method().into(),
         ip: String::new(), // filled from the panel connection
+        caps: nextpane_proto::CAPS.iter().map(|c| c.to_string()).collect(),
+        node: Command::new("node").arg("--version").env("PATH", apps::path_var()).output().ok().filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().chars().take(32).collect()).unwrap_or_default(),
     }
 }
 

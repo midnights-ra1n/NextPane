@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use nextpane_proto::{AgentMsg, AppSpec, Command, ServerMsg};
+use nextpane_proto::{AgentMsg, AppSpec, Command, Metrics, ServerMsg};
 use rusqlite::{params, OptionalExtension};
 use std::{sync::atomic::Ordering, time::Duration};
 use tokio::{sync::{mpsc, oneshot}, time::timeout};
@@ -49,11 +49,24 @@ pub async fn ws(State(st): State<St>, headers: HeaderMap, upgrade: WebSocketUpgr
                         id
                     }
                     None => {
-                        db.execute(
-                            "INSERT INTO hosts (machine_id, secret_hash, name, created) VALUES (?1, ?2, ?3, ?4)",
-                            params![machine, crypto::sha(&secret), format!("host-{}", &machine[..machine.len().min(8)]), now()],
-                        )?;
-                        db.last_insert_rowid()
+                        // A host imported in advance (Hosts > Import) under the name the agent announces.
+                        let pending: Option<i64> = match h("x-host-name") {
+                            Some(n) => db.query_row("SELECT id FROM hosts WHERE machine_id LIKE 'pending-%' AND name=?1 ORDER BY id LIMIT 1", [n], |r| r.get(0)).optional()?,
+                            None => None,
+                        };
+                        match pending {
+                            Some(id) => {
+                                db.execute("UPDATE hosts SET machine_id=?1, secret_hash=?2 WHERE id=?3", params![machine, crypto::sha(&secret), id])?;
+                                id
+                            }
+                            None => {
+                                db.execute(
+                                    "INSERT INTO hosts (machine_id, secret_hash, name, created) VALUES (?1, ?2, ?3, ?4)",
+                                    params![machine, crypto::sha(&secret), format!("host-{}", &machine[..machine.len().min(8)]), now()],
+                                )?;
+                                db.last_insert_rowid()
+                            }
+                        }
                     }
                 };
                 audit(&db, "host.enroll", &format!("host {id} ({machine})"));
@@ -133,6 +146,9 @@ async fn session(st: St, host_id: i64, welcome: Option<String>, sock: WebSocket)
             Ok(AgentMsg::Metrics(m)) => {
                 let mut h = st.history.lock().unwrap();
                 let q = h.entry(host_id).or_default();
+                if let Some(prev) = q.back() {
+                    crashes(&st, host_id, prev, &m);
+                }
                 q.push_back(m);
                 while q.len() > HISTORY {
                     q.pop_front();
@@ -174,8 +190,43 @@ async fn session(st: St, host_id: i64, welcome: Option<String>, sock: WebSocket)
     }
 }
 
+/// Notify when an app was restarted by systemd since the previous sample (crash, OOM kill),
+/// at most once per app every 15 minutes so a crash loop does not flood the channel.
+fn crashes(st: &St, host_id: i64, prev: &Metrics, m: &Metrics) {
+    for a in &m.apps {
+        let before = prev.apps.iter().find(|p| p.name == a.name).and_then(|p| p.restarts);
+        let (Some(b), Some(n)) = (before, a.restarts) else { continue };
+        if n <= b {
+            continue;
+        }
+        let key = (host_id, a.name.clone());
+        let mut last = st.crash_notified.lock().unwrap();
+        if last.get(&key).is_some_and(|t| now() - t < 900) {
+            continue;
+        }
+        last.insert(key, now());
+        let why = a.last_exit.as_deref().filter(|r| *r != "success").map(|r| format!(" ({r})")).unwrap_or_default();
+        notify::send(st, "app_crash", format!("NextPane: {} on {} crashed and was restarted{why}, {n} restart(s) since its last start", a.name, notify::host_name(st, host_id)));
+    }
+}
+
+/// Refuse a command the host's agent would not run correctly (it predates the feature).
+pub fn supports(st: &St, host_id: i64, cmd: &Command) -> Result<(), ApiErr> {
+    let live = st.live.lock().unwrap();
+    let Some(l) = live.get(&host_id) else { return Err(ApiErr(StatusCode::SERVICE_UNAVAILABLE, "host is offline".into())) };
+    match cmd.needs().into_iter().find(|n| !l.info.caps.iter().any(|c| c == n)) {
+        Some(n) => {
+            let what = match n { "rollback" => "instant rollbacks", "release_cmd" => "release commands", "shared_paths" => "persistent paths", "audit" => "dependency audits",
+                "audit_gate" => "audit gates", "host_updates" => "OS update checks", n => n };
+            Err(ApiErr(StatusCode::CONFLICT, format!("agent {} on this host does not support {what} yet: update it (Hosts > Update agent)", l.info.version)))
+        }
+        None => Ok(()),
+    }
+}
+
 /// Send a command and wait for the agent's answer.
 pub async fn command(st: &St, host_id: i64, cmd: Command, wait: Duration) -> Result<CmdResult, ApiErr> {
+    supports(st, host_id, &cmd)?;
     let tx = st.live.lock().unwrap().get(&host_id).map(|l| l.tx.clone()).ok_or_else(|| ApiErr(StatusCode::SERVICE_UNAVAILABLE, "host is offline".into()))?;
     let id = st.next_id.fetch_add(1, Ordering::Relaxed);
     let (otx, orx) = oneshot::channel();

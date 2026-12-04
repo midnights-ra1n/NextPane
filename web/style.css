@@ -264,3 +264,6 @@ dialog.palette .d-body { padding: 0; max-height: none; }
   .env-row, .fw-row { grid-template-columns: 1fr 1fr; }
   h1 { font-size: 22px; }
 }
+.sev-critical { color: var(--err); } .badge.sev-critical { border-color: rgba(242,87,87,.4); background: rgba(242,87,87,.08); }
+.sev-high { color: var(--warn); } .badge.sev-high { border-color: rgba(245,166,35,.4); background: rgba(245,166,35,.08); }
+.badge.sev-moderate { color: var(--fg); }

@@ -220,7 +220,7 @@ async function refreshSide() {
     const list = document.getElementById('side-hosts');
     if (!list) return;
     list.replaceChildren(...(hosts.length ? hosts.map((x) => h('a', { href: `#/hosts/${x.id}`, 'data-nav': `#/hosts/${x.id}` },
-      h('span', { class: 'dot ' + (x.online ? 'ok' : 'err') }), h('span', { class: 'grow ellipsis' }, x.name),
+      h('span', { class: 'dot ' + (x.online ? 'ok' : waiting(x) ? '' : 'err') }), h('span', { class: 'grow ellipsis' }, x.name),
       x.online && x.info.version && latest_agent && x.info.version !== latest_agent && h('span', { class: 'mini-badge', title: 'Agent update available' }, '↑'),
       h('span', { class: 'count' }, x.apps || ''))) : [h('p', { class: 'dim small pad' }, 'No hosts yet')]));
     document.getElementById('count-hosts').textContent = hosts.length ? `${hosts.filter((x) => x.online).length}/${hosts.length}` : '';
@@ -367,7 +367,9 @@ function appStatus(a) {
   return a.metrics.running ? ['ok', 'Running'] : ['err', 'Stopped'];
 }
 
-function deploymentsTable(deps, { showApp = false, onOpen, onRedeploy } = {}) {
+const exitLabel = (r) => ({ 'oom-kill': 'out of memory', 'exit-code': 'exited with an error', signal: 'killed by a signal', 'core-dump': 'crashed (core dump)', timeout: 'timed out' }[r] || r);
+
+function deploymentsTable(deps, { showApp = false, onOpen, onRedeploy, release } = {}) {
   const cols = ['Status', showApp && 'App', showApp && 'Host', 'Commit', 'Trigger', 'Started', 'Duration', onRedeploy && ''].filter((c) => c !== false && c !== undefined);
   return h('div', { class: 'table-wrap' }, h('table', {},
     h('thead', {}, h('tr', {}, cols.map((t) => h('th', {}, t)))),
@@ -376,7 +378,8 @@ function deploymentsTable(deps, { showApp = false, onOpen, onRedeploy } = {}) {
       showApp && h('td', {}, h('a', { href: `#/apps/${d.app_id}`, onclick: (e) => e.stopPropagation() }, h('strong', {}, d.app))),
       showApp && h('td', { class: 'muted' }, d.host),
       h('td', { class: 'mono' }, short(d.sha)), h('td', { class: 'muted' }, d.trigger), h('td', { class: 'muted nowrap' }, ago(d.started)), h('td', { class: 'mono muted' }, dur(d.started, d.finished) || '…'),
-      onRedeploy && h('td', { class: 'num' }, d.sha && d.status !== 'running' && h('button', { class: 'btn sm', title: 'Deploy this commit again (rollback)', onclick: (e) => { e.stopPropagation(); onRedeploy(d, e.currentTarget); } }, 'Redeploy')))))));
+      onRedeploy && h('td', { class: 'num' }, d.sha && d.status !== 'running' && (release?.(d) === 'current' ? h('span', { class: 'badge' }, 'live')
+        : h('button', { class: 'btn sm', title: release?.(d) ? 'Switch back to this release, no rebuild' : 'Build and deploy this commit again', onclick: (e) => { e.stopPropagation(); onRedeploy(d, e.currentTarget); } }, release?.(d) ? 'Rollback' : 'Redeploy'))))))));
 }
 
 let logTimer;
@@ -411,15 +414,21 @@ async function overview() {
 
     const alerts = [];
     for (const x of hosts) {
-      if (!x.online) alerts.push(['err', `${x.name} is offline`, `last seen ${ago(x.last_seen)}`, `#/hosts/${x.id}`]);
+      if (waiting(x)) alerts.push(['info', `${x.name} is waiting for its agent`, 'imported host', `#/hosts/${x.id}`]);
+      else if (!x.online) alerts.push(['err', `${x.name} is offline`, `last seen ${ago(x.last_seen)}`, `#/hosts/${x.id}`]);
       const m = x.online && x.metrics;
       if (m && m.disk_used / m.disk_total > 0.85) alerts.push(['warn', `${x.name}: disk ${pct((m.disk_used / m.disk_total) * 100)} full`, bytes(m.disk_total - m.disk_used) + ' free', `#/hosts/${x.id}`]);
       if (m && m.mem_used / m.mem_total > 0.9) alerts.push(['warn', `${x.name}: memory ${pct((m.mem_used / m.mem_total) * 100)} used`, '', `#/hosts/${x.id}`]);
+      if (x.updates?.security) alerts.push(['warn', `${x.name}: ${x.updates.security} security update${x.updates.security > 1 ? 's' : ''} for the OS`, x.updates.packages.slice(0, 3).join(', '), `#/hosts/${x.id}/settings`]);
+      if (x.node?.eol) alerts.push(['err', `${x.name}: Node.js ${x.node.version} is end-of-life`, `since ${x.node.end}`, `#/hosts/${x.id}/settings`]);
+      else if (x.node?.security) alerts.push(['warn', `${x.name}: Node.js ${x.node.version} has a security release`, `→ ${x.node.latest}`, `#/hosts/${x.id}/settings`]);
       if (x.online && latest_agent && x.info.version && x.info.version !== latest_agent) alerts.push(['info', `${x.name}: agent ${x.info.version} → ${latest_agent} available`, 'update from Hosts', `#/hosts`]);
     }
     for (const a of apps) {
       if (a.last_status === 'failed') alerts.push(['err', `${a.spec.name}: last deployment failed`, a.host_name, `#/apps/${a.id}`]);
       else if (a.online && a.last_sha && a.metrics && !a.metrics.running && a.last_status !== 'running') alerts.push(['err', `${a.spec.name} is stopped`, a.host_name, `#/apps/${a.id}`]);
+      if (vulnCount(a.audit, 2)) alerts.push([a.audit.critical ? 'err' : 'warn', `${a.spec.name}: ${a.audit.critical ? `${a.audit.critical} critical` : ''}${a.audit.critical && a.audit.high ? ', ' : ''}${a.audit.high ? `${a.audit.high} high` : ''} vulnerabilit${vulnCount(a.audit, 2) > 1 ? 'ies' : 'y'}`, a.host_name, `#/apps/${a.id}/security`]);
+      if (a.online && a.metrics?.restarts) alerts.push(['warn', `${a.spec.name}: ${a.metrics.restarts} crash restart${a.metrics.restarts > 1 ? 's' : ''}${a.metrics.last_exit && a.metrics.last_exit !== 'success' ? ` (${exitLabel(a.metrics.last_exit)})` : ''}`, a.host_name, `#/apps/${a.id}/logs`]);
       if (a.metrics?.running && a.spec.memory_mb && a.metrics.mem > a.spec.memory_mb * KB * KB * 0.9) alerts.push(['warn', `${a.spec.name}: memory at ${pct((a.metrics.mem / (a.spec.memory_mb * KB * KB)) * 100)} of its limit`, a.host_name, `#/apps/${a.id}`]);
     }
     const order = { err: 0, warn: 1, info: 2 };
@@ -444,7 +453,7 @@ async function overview() {
         h('div', { class: 'stack' },
           h('div', { class: 'section-title' }, h('h2', {}, 'Hosts'), h('a', { href: '#/hosts', class: 'muted small' }, 'View all →')),
           hosts.length ? hosts.map((x) => h('a', { class: 'card', href: `#/hosts/${x.id}` },
-            h('div', { class: 'card-head' }, h('div', { class: 'row' }, h('span', { class: 'dot ' + (x.online ? 'ok' : 'err') }), h('span', { class: 'card-title' }, x.name)), h('span', { class: 'dim small' }, `${x.apps} app${x.apps === 1 ? '' : 's'}`)),
+            h('div', { class: 'card-head' }, h('div', { class: 'row' }, h('span', { class: 'dot ' + (x.online ? 'ok' : waiting(x) ? '' : 'err') }), h('span', { class: 'card-title' }, x.name)), h('span', { class: 'dim small' }, `${x.apps} app${x.apps === 1 ? '' : 's'}`)),
             x.online ? hostMeters(x.metrics) : h('p', { class: 'dim small' }, `Offline · seen ${ago(x.last_seen)}`)))
             : empty('No hosts yet', 'Install the agent on a Linux server.', h('button', { class: 'btn primary', onclick: addHostDialog }, 'Add host')))));
   };
@@ -478,15 +487,75 @@ async function hostsPage() {
     grid.replaceChildren(!hosts.length
       ? empty('No hosts yet', 'Install the agent on a Linux server to start deploying apps.', h('button', { class: 'btn primary', onclick: addHostDialog }, 'Add your first host'))
       : h('div', { class: 'grid' }, shown.map((x) => h('a', { class: 'card', href: `#/hosts/${x.id}` },
-        h('div', { class: 'card-head' }, h('div', { class: 'row' }, h('span', { class: 'dot ' + (x.online ? 'ok' : 'err'), title: x.online ? 'online' : 'offline' }), h('span', { class: 'card-title' }, x.name)), versionBadge(x.info, latest_agent)),
+        h('div', { class: 'card-head' }, h('div', { class: 'row' }, h('span', { class: 'dot ' + (x.online ? 'ok' : waiting(x) ? '' : 'err'), title: x.online ? 'online' : waiting(x) ? 'waiting for its agent' : 'offline' }), h('span', { class: 'card-title' }, x.name)), versionBadge(x.info, latest_agent)),
         h('p', { class: 'muted small' }, [x.info.os, x.info.arch, x.info.cpus && `${x.info.cpus} vCPU`, `${x.apps} app${x.apps === 1 ? '' : 's'}`].filter(Boolean).join(' · ') || 'waiting for agent', !x.online && ` · seen ${ago(x.last_seen)}`),
-        x.online ? hostMeters(x.metrics) : h('p', { class: 'dim small' }, 'Offline')))));
+        x.online ? hostMeters(x.metrics) : h('p', { class: 'dim small' }, waiting(x) ? 'Waiting for its agent' : 'Offline')))));
   };
   filter.addEventListener('input', draw);
-  page({ title: 'Hosts', sub: `${data.hosts.length} host${data.hosts.length === 1 ? '' : 's'} · ${data.hosts.filter((x) => x.online).length} online`, actions: [updAll, h('button', { class: 'btn primary', onclick: addHostDialog }, icon('plus', 14), 'Add host')] },
+  page({ title: 'Hosts', sub: `${data.hosts.length} host${data.hosts.length === 1 ? '' : 's'} · ${data.hosts.filter((x) => x.online).length} online`, actions: [updAll, h('button', { class: 'btn', onclick: importHostsDialog }, 'Import hosts'), h('button', { class: 'btn primary', onclick: addHostDialog }, icon('plus', 14), 'Add host')] },
     h('div', { class: 'toolbar' }, filter), grid);
   draw();
   every(5000, async () => { try { data = await api('/api/hosts'); draw(); } catch {} });
+}
+
+const installCmd = (key, pin, name) => `${pin ? `curl -fsSLk --pinnedpubkey sha256//${pin.spki}` : 'curl -fsSL'} ${location.origin}/install.sh | sudo NEXTPANE_SERVER=${wsOrigin()}/agent/ws${pin ? ` NEXTPANE_FINGERPRINT=${pin.cert}` : ''} NEXTPANE_TOKEN=${key}${name ? ` NEXTPANE_NAME=${name}` : ''} sh`;
+const waiting = (x) => !x.online && !x.last_seen;
+
+async function importHostsDialog() {
+  const ta = h('textarea', { class: 'mono', rows: 9, placeholder: 'web-1\nweb-2.example.com\n\n# or an Ansible inventory:\n[web]\nweb-3 ansible_host=10.0.0.3' });
+  const out = h('div', { class: 'stack' });
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: () => act(go, async () => {
+    const r = await api('/api/hosts/import', { method: 'POST', body: { text: ta.value } });
+    refreshSide();
+    const notes = [...r.skipped.map((n) => `${n} already exists`), ...r.invalid.map((l) => `“${l}” is not a host name`)];
+    if (!r.created.length) return out.replaceChildren(h('p', { class: 'muted' }, `Nothing created: ${notes.join(', ')}.`));
+    const [{ key }, sys] = await Promise.all([api('/api/enroll-keys', { method: 'POST', body: { name: `import ${new Date().toISOString().slice(0, 10)}` } }), api('/api/system')]);
+    const pin = location.protocol === 'https:' && sys.tls_pin;
+    go.remove();
+    ta.disabled = true;
+    out.replaceChildren(
+      h('p', {}, `${r.created.length} host${r.created.length > 1 ? 's' : ''} created, waiting for ${r.created.length > 1 ? 'their agents' : 'its agent'}.`, notes.length ? h('span', { class: 'muted' }, ` Skipped: ${notes.join(', ')}.`) : null),
+      h('p', { class: 'muted small' }, 'Each one is taken over by the first agent that announces its name at enrollment: NEXTPANE_NAME, or else the machine hostname. The enrollment key below is shown once; revoke it in Settings when the rollout is done.'),
+      h('h3', {}, 'Ansible inventory'),
+      code(`[nextpane]\n${r.created.join('\n')}\n\n[nextpane:vars]\nnextpane_server_url=${wsOrigin()}/agent/ws\nnextpane_release_url=${sys.release_url || '<release URL>'}\nnextpane_enroll_token=${key}${pin ? `\nnextpane_server_fingerprint=${pin.cert}` : ''}`),
+      h('p', { class: 'dim small' }, 'ansible-playbook -i inventory.ini playbooks/agent.yml (add ansible_host=<ip> to names that do not resolve). The role announces the inventory name.'),
+      h('h3', {}, 'Or on each host'),
+      code(installCmd(key, pin, r.created.length === 1 ? r.created[0] : '<name>')));
+  }) }, 'Import');
+  modal('Import hosts', h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'One host per line, a CSV (first column) or an Ansible INI inventory. The hosts appear right away and wait for their agent; you can already add their apps.'), field('Hosts', ta), out), go, 'wide');
+}
+
+async function discoverDialog(hostId) {
+  const body = h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'Looking for PM2 processes, systemd services and Git checkouts…'));
+  modal('Existing apps on this host', body, undefined, 'wide');
+  let r;
+  try { r = await api(`/api/hosts/${hostId}/discover`); } catch (e) { return body.replaceChildren(empty('Cannot search this host', e.message)); }
+  body.replaceChildren(r.found.length ? h('div', { class: 'stack' },
+    h('p', { class: 'muted small' }, 'Node.js apps running outside NextPane. Import one to deploy it from Git with NextPane, then stop the old process.'),
+    h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['App', 'Repository', 'Port', ''].map((t) => h('th', {}, t)))),
+      h('tbody', {}, r.found.map((f) => h('tr', {},
+        h('td', {}, h('div', { class: 'row nowrap' }, h('span', { class: 'dot ' + (f.running ? 'ok' : '') , title: f.running ? 'running' : 'not running' }), h('strong', {}, f.process || f.name), h('span', { class: 'badge' }, f.source), f.framework ? h('span', { class: 'badge' }, f.framework) : null), h('div', { class: 'mono small muted' }, f.dir)),
+        h('td', { class: 'mono small' }, f.repo || h('span', { class: 'dim' }, 'no git remote')),
+        h('td', { class: 'mono small' }, f.port || '—'),
+        h('td', { class: 'num nowrap' }, f.managed ? h('span', { class: 'dim small' }, 'already in NextPane') : h('button', { class: 'btn sm', type: 'button', onclick: () => importAppDialog(hostId, f) }, 'Import…'))))))))
+    : empty('Nothing found', 'NextPane looks at PM2 process lists saved with “pm2 save”, systemd services that run Node.js, and Git checkouts with a package.json in /var/www, /srv, /opt and home folders.'));
+}
+
+function importAppDialog(hostId, f) {
+  const form = specForm({ name: f.name, repo: f.repo, branch: f.branch, port: f.port ?? 3000, start_cmd: f.start_cmd, cache_paths: f.framework === 'Next.js' ? ['.next/cache'] : [] }, true);
+  const env = h('input', { type: 'checkbox', checked: f.env.length > 0, disabled: !f.env.length });
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: () => act(go, async () => {
+    const r = await api(`/api/hosts/${hostId}/import`, { method: 'POST', body: { dir: f.dir, spec: form.read(), env: env.checked } });
+    document.querySelectorAll('dialog').forEach((d) => d.close());
+    refreshSide();
+    location.hash = `#/apps/${r.id}`;
+  }, (r) => `Imported${r.env ? ` with ${r.env} variables` : ''}. Stop the old process, then deploy.`) }, 'Import app');
+  modal(`Import ${f.process || f.name}`, h('div', { class: 'stack' },
+    h('p', { class: 'muted small' }, `From ${f.source} · ${f.dir} · runs as ${f.user} · ${f.pm}`),
+    !f.repo ? h('div', { class: 'alert-row' }, h('span', { class: 'dot warn' }), h('span', { class: 'grow' }, 'No Git remote in this folder: enter the repository URL. NextPane deploys from Git, not from the folder.')) : null,
+    form.el,
+    h('label', { class: 'check' }, env, h('span', {}, f.env.length ? `Import its ${f.env.length} environment variable${f.env.length > 1 ? 's' : ''} (${f.env.slice(0, 6).join(', ')}${f.env.length > 6 ? '…' : ''}), from ${f.source === 'folder' ? '.env' : `${f.source} and .env`}` : 'No environment variables found')),
+    f.stop_hint ? h('div', { class: 'stack' }, h('p', { class: 'muted small' }, `The old process keeps running${f.port ? ` and holds port ${f.port}` : ''}. Stop it right before the first deploy:`), code(f.stop_hint)) : null), go, 'wide');
 }
 
 async function addHostDialog() {
@@ -499,9 +568,7 @@ async function addHostDialog() {
     out.replaceChildren(
       h('p', { class: 'muted small' }, 'This key is shown only once. It can enroll any number of hosts; revoke it in Settings when done.'),
       h('h3', {}, 'One-line install (Debian, Ubuntu, RHEL, Alma, Rocky…)'),
-      pin
-        ? code(`curl -fsSLk --pinnedpubkey sha256//${pin.spki} ${location.origin}/install.sh | sudo NEXTPANE_SERVER=${wsOrigin()}/agent/ws NEXTPANE_FINGERPRINT=${pin.cert} NEXTPANE_TOKEN=${key} sh`)
-        : code(`curl -fsSL ${location.origin}/install.sh | sudo NEXTPANE_SERVER=${wsOrigin()}/agent/ws NEXTPANE_TOKEN=${key} sh`),
+      code(installCmd(key, pin)),
       pin && h('p', { class: 'dim small' }, 'The panel uses a self-signed certificate: the agent and curl trust only its fingerprint, shown in the panel logs at startup.'),
       location.protocol === 'http:' && h('p', { class: 'dim small' }, 'Plain HTTP: the token and environment variables travel unencrypted. Use only on a trusted network, or enable NEXTPANE_TLS.'),
       h('h3', {}, 'Ansible (group_vars)'),
@@ -511,6 +578,23 @@ async function addHostDialog() {
       h('p', { class: 'dim small' }, 'The host appears in the sidebar as soon as the agent connects.'));
   }) }, 'Create enrollment key');
   modal('Add a host', h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'The agent opens one outbound WebSocket to this panel. No inbound port is needed on the host.'), field('Key name', name), out), create);
+}
+
+function nodeInfo(host) {
+  const n = host.node, v = host.info.node;
+  if (!v) return 'not found in PATH';
+  if (!n) return v;
+  return h('span', { class: 'row' }, v, n.eol ? h('span', { class: 'badge red' }, `end-of-life since ${n.end}`) : n.end && h('span', { class: 'dim small' }, `supported until ${n.end}`),
+    n.security ? h('span', { class: 'badge red' }, `security release: ${n.latest}`) : n.latest !== v && h('span', { class: 'badge blue' }, `${n.latest} available`));
+}
+
+function osUpdates(host, id) {
+  const u = host.updates;
+  const check = h('button', { class: 'btn', type: 'button', disabled: !host.online, onclick: () => act(check, () => api(`/api/hosts/${id}/updates`, { method: 'POST' }).then(render), 'Checked') }, 'Check now');
+  return section('OS updates', 'Read from the package manager cache (refreshed by apt-daily or dnf-makecache), checked once a day. Install them with your usual tools or Ansible.',
+    u ? h('div', { class: 'stack' }, h('p', {}, `${u.total} update${u.total === 1 ? '' : 's'} pending with ${u.manager}, `, h('strong', { class: u.security ? 'red' : '' }, `${u.security} security`), h('span', { class: 'dim small' }, ` · checked ${ago(u.ts)}`)),
+      u.packages.length > 0 && h('p', { class: 'mono small muted' }, u.packages.join(' ')))
+      : h('p', { class: 'muted small' }, 'Not checked yet.'), [h('span', {}), check]);
 }
 
 function hostStats(host) {
@@ -551,7 +635,7 @@ function appsTable(apps, { showHost = false } = {}) {
     }))));
 }
 
-const APP_DEFAULTS = { name: '', repo: '', branch: 'main', install_cmd: '', build_cmd: '', start_cmd: '', port: 3000, cpu_percent: null, memory_mb: null, cache_paths: ['.next/cache'], auto_deploy: true, firewall: [] };
+const APP_DEFAULTS = { name: '', repo: '', branch: 'main', install_cmd: '', build_cmd: '', start_cmd: '', port: 3000, cpu_percent: null, memory_mb: null, cache_paths: ['.next/cache'], auto_deploy: true, firewall: [], shared_paths: [], release_cmd: '', audit_gate: '' };
 
 function specForm(spec, isNew) {
   const s = { ...APP_DEFAULTS, ...spec };
@@ -566,16 +650,21 @@ function specForm(spec, isNew) {
     cpu_percent: h('input', { type: 'number', min: 1, value: s.cpu_percent ?? '', placeholder: 'unlimited' }),
     memory_mb: h('input', { type: 'number', min: 16, value: s.memory_mb ?? '', placeholder: 'unlimited' }),
     cache_paths: h('textarea', { class: 'mono', rows: 2 }, (s.cache_paths || []).join('\n')),
+    shared_paths: h('textarea', { class: 'mono', rows: 2, placeholder: 'public/uploads\ndata' }, (s.shared_paths || []).join('\n')),
+    release_cmd: h('input', { value: s.release_cmd, placeholder: 'none (e.g. npx prisma migrate deploy)', class: 'mono' }),
+    audit_gate: select([['', 'Never'], ['critical', 'Critical vulnerabilities'], ['high', 'High or critical'], ['moderate', 'Moderate or worse'], ['low', 'Any vulnerability']], s.audit_gate || '', 'Block deploys'),
     auto_deploy: h('input', { type: 'checkbox', checked: s.auto_deploy }),
   };
   const num = (el) => (el.value === '' ? null : Number(el.value));
+  const lines = (el) => el.value.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
   const read = () => ({
     ...s,
     name: f.name.value.trim(), repo: f.repo.value.trim(), branch: f.branch.value.trim(), port: num(f.port),
     install_cmd: f.install_cmd.value.trim(), build_cmd: f.build_cmd.value.trim(), start_cmd: f.start_cmd.value.trim(),
     cpu_percent: num(f.cpu_percent), memory_mb: num(f.memory_mb), auto_deploy: f.auto_deploy.checked,
-    cache_paths: f.cache_paths.value.split(/[\n,]/).map((x) => x.trim()).filter(Boolean),
+    cache_paths: lines(f.cache_paths), shared_paths: lines(f.shared_paths), release_cmd: f.release_cmd.value.trim(), audit_gate: f.audit_gate.value,
   });
+  f.audit_gate.classList.remove('auto');
   const tpl = isNew && select([['web', 'Web app (Next.js, Express…)'], ['discord', 'Discord bot (discord.js)']], 'web', 'Type');
   if (tpl) {
     tpl.classList.remove('auto');
@@ -593,8 +682,11 @@ function specForm(spec, isNew) {
     field('Git repository', f.repo, 'Any provider. Private repos: SSH URL (git@…) and the deploy key from Settings added once to your Git account.'),
     field('Branch', f.branch), field('Port', f.port, 'Exported as PORT.'),
     field('Install command', f.install_cmd), field('Build command', f.build_cmd), field('Start command', f.start_cmd),
+    field('Release command', f.release_cmd, 'Runs after the build, before the new version starts (migrations). Failing cancels the deploy.'),
     field('CPU limit (%)', f.cpu_percent, '100 = one full core.'), field('Memory limit (MB)', f.memory_mb, 'Hard limit, the app is restarted if it exceeds it.'),
     field('Cache paths', f.cache_paths, 'Relative to the app, one per line. Wiped by “Clear cache”.'),
+    field('Block deploys on', f.audit_gate, 'Checks the installed dependencies against the npm advisory database before the build.'),
+    field('Persistent paths', f.shared_paths, 'Kept across deploys (uploads, SQLite…), one per line. Seeded from the repo on first deploy.'),
     h('label', { class: 'check full' }, f.auto_deploy, h('span', {}, 'Deploy automatically on every new commit')));
   return { el, read };
 }
@@ -625,10 +717,10 @@ async function hostPage(id, tab = 'overview') {
     const upd = h('button', { class: 'btn', onclick: () => act(upd, () => api(`/api/hosts/${id}/update`, { method: 'POST' }), (r) => r.output) }, `Update agent to ${host.latest_agent}`);
     head.replaceChildren(h('div', { class: 'page-head' },
       h('div', {}, h('h1', {}, host.name), h('div', { class: 'sub' },
-        h('span', { class: 'row' }, h('span', { class: 'dot ' + (host.online ? 'ok' : 'err') }), host.online ? 'Online' : `Offline · ${ago(host.last_seen)}`),
+        h('span', { class: 'row' }, h('span', { class: 'dot ' + (host.online ? 'ok' : waiting(host) ? '' : 'err') }), host.online ? 'Online' : waiting(host) ? 'Waiting for its agent (install it with this host name as NEXTPANE_NAME)' : `Offline · ${ago(host.last_seen)}`),
         [i.hostname, i.ip, i.os, i.kernel && `kernel ${i.kernel}`, i.arch].filter(Boolean).map((x) => h('span', {}, x)),
         i.firewall && h('span', { class: 'badge' }, `firewall: ${i.firewall}`), versionBadge(i, host.latest_agent))),
-      h('div', { class: 'row' }, canUpdate && upd, h('button', { class: 'btn primary', onclick: () => newAppDialog(id) }, icon('plus', 14), 'New app'))));
+      h('div', { class: 'row' }, canUpdate && upd, host.online && h('button', { class: 'btn', onclick: () => discoverDialog(id) }, 'Find existing apps'), h('button', { class: 'btn primary', onclick: () => newAppDialog(id) }, icon('plus', 14), 'New app'))));
   };
   const drawLive = () => {
     drawHead();
@@ -679,8 +771,9 @@ async function hostPage(id, tab = 'overview') {
     const i = host.info;
     body.append(h('div', { class: 'stack' },
       section('Display name', null, name, [h('span', { class: 'dim small' }, 'Shown in the sidebar and notifications.'), save]),
-      section('System', null, h('dl', { class: 'kv' }, [['Hostname', i.hostname], ['OS', i.os], ['Kernel', i.kernel], ['Architecture', i.arch], ['CPU', i.cpus && `${i.cpus} vCPU`], ['Firewall', i.firewall], ['Agent', i.version], ['Installed as', i.install]]
+      section('System', null, h('dl', { class: 'kv' }, [['Hostname', i.hostname], ['OS', i.os], ['Kernel', i.kernel], ['Architecture', i.arch], ['CPU', i.cpus && `${i.cpus} vCPU`], ['Firewall', i.firewall], ['Agent', i.version], ['Installed as', i.install], ['Node.js', nodeInfo(host)]]
         .map(([k, v]) => [h('dt', {}, k), h('dd', { class: 'mono' }, v || '—')]))),
+      osUpdates(host, id),
       section('Agent identity', 'Each host proves its identity with a secret issued at enrollment.', null, [h('span', {}), reset]),
       section('Delete host', null, null, [h('span', { class: 'small muted' }, 'This cannot be undone.'), del], 'danger')));
   }
@@ -722,12 +815,22 @@ async function appPage(id, tab = 'deployments') {
   const depList = h('div', {});
   const openLog = h('div', {});
 
+  // 'current' for the live release (newest successful deployment of that commit), true when it is still on disk.
+  const release = (d) => {
+    const m = app.metrics, sha = d.sha?.slice(0, 12);
+    if (!sha || d.status !== 'success' || !app.caps?.includes('rollback') || !m?.releases?.includes(sha)) return false;
+    return m.release === sha && app.deployments.find((x) => x.status === 'success' && x.sha?.startsWith(sha)) === d ? 'current' : true;
+  };
   const redeploy = async (d, btn) => {
-    if (await confirmDialog('Redeploy', `Deploy commit ${short(d.sha)} of ${s.name} again? Use it to roll back to this version.`, 'Redeploy', false))
+    const pause = s.auto_deploy ? ' It stays in place until the next push to the branch.' : '';
+    if (release(d)) {
+      if (await confirmDialog('Rollback', `Switch ${s.name} back to ${short(d.sha)}? The release is still on the host: no rebuild, only a restart.${pause}`, 'Rollback', false))
+        run(btn, () => api(`/api/apps/${id}/rollback`, { method: 'POST', body: { sha: d.sha } }), `Rolling back to ${short(d.sha)}`);
+    } else if (await confirmDialog('Redeploy', `Build and deploy commit ${short(d.sha)} of ${s.name} again?${pause}`, 'Redeploy', false))
       run(btn, () => api(`/api/apps/${id}/deploy`, { method: 'POST', body: { sha: d.sha } }), `Deploying ${short(d.sha)}`);
   };
   const drawDeployments = () => depList.replaceChildren(app.deployments.length
-    ? deploymentsTable(app.deployments, { onOpen: (d) => showLog(openLog, d.id, refresh), onRedeploy: redeploy })
+    ? deploymentsTable(app.deployments, { onOpen: (d) => showLog(openLog, d.id, refresh), onRedeploy: redeploy, release })
     : empty('No deployments yet', app.online ? 'Press Deploy to build and start the app.' : 'The host is offline.'));
 
   const refresh = async () => {
@@ -750,7 +853,8 @@ async function appPage(id, tab = 'deployments') {
         h('a', { href: `#/hosts/${app.host_id}`, class: 'badge' }, icon('hosts', 12), app.host_name), !app.online && h('span', { class: 'badge red' }, 'host offline'))),
       h('div', { class: 'row' }, m?.running ? action('stop', 'Stop') : action('start', 'Start'), action('restart', 'Restart'), cache, deploy)),
     h('div', { class: 'stats' },
-      statCard('Status', label, s.auto_deploy ? 'auto-deploy' : 'manual', h('p', { class: 'dim small' }, app.deployments[0] ? `last deploy ${ago(app.deployments[0].started)}` : 'never deployed')),
+      statCard('Status', label, s.auto_deploy ? 'auto-deploy' : 'manual', [h('p', { class: 'dim small' }, app.deployments[0] ? `last deploy ${ago(app.deployments[0].started)}` : 'never deployed'),
+        m?.restarts ? h('p', { class: 'small red', title: 'Automatic restarts by systemd since the app was last started' }, `${m.restarts} crash restart${m.restarts > 1 ? 's' : ''}${m.last_exit && m.last_exit !== 'success' ? ` · ${exitLabel(m.last_exit)}` : ''}`) : null]),
       statCard('CPU', pct(m?.cpu), s.cpu_percent ? `limit ${s.cpu_percent}%` : 'no limit', spark(hist.map((x) => x.cpu), s.cpu_percent || peak('cpu'))),
       statCard('Memory', bytes(m?.mem), s.memory_mb ? `limit ${s.memory_mb} MB` : 'no limit',
         [spark(hist.map((x) => x.mem), memLimit || peak('mem')), memLimit ? bar([[(m?.mem || 0) > memLimit * 0.9 ? 'hot' : 'apps', ((m?.mem || 0) / memLimit) * 100]]) : null]),
@@ -790,6 +894,8 @@ async function appPage(id, tab = 'deployments') {
     body.append(discordTab(app));
   } else if (tab === 'firewall') {
     body.append(firewallEditor(app, refresh));
+  } else if (tab === 'security') {
+    body.append(securityTab(app));
   } else if (tab === 'settings') {
     const form = specForm(s, false);
     const save = h('button', { class: 'btn primary', type: 'button', onclick: () => act(save, () => api(`/api/apps/${id}`, { method: 'PUT', body: form.read() }), (r) => r.output || 'Saved').then(refresh) }, 'Save & apply');
@@ -832,7 +938,7 @@ async function appPage(id, tab = 'deployments') {
   }
 
   page({ crumbs: [['Hosts', '#/hosts'], [app.host_name, `#/hosts/${app.host_id}`], [s.name, `#/apps/${id}`]] }, head,
-    tabs(`#/apps/${id}`, tab, [['deployments', 'Deployments'], ['logs', 'Logs'], app.discord && ['discord', 'Discord'], ['env', 'Environment'], ['firewall', `Firewall${s.firewall.length ? ` · ${s.firewall.length}` : ''}`], ['settings', 'Settings']].filter(Boolean)), body);
+    tabs(`#/apps/${id}`, tab, [['deployments', 'Deployments'], ['logs', 'Logs'], app.discord && ['discord', 'Discord'], ['env', 'Environment'], ['security', `Security${vulnCount(app.audit, 2) ? ` · ${vulnCount(app.audit, 2)}` : ''}`], ['firewall', `Firewall${s.firewall.length ? ` · ${s.firewall.length}` : ''}`], ['settings', 'Settings']].filter(Boolean)), body);
   await refresh();
   every(5000, refresh);
 }
@@ -955,6 +1061,56 @@ function discordTab(app) {
   return box;
 }
 
+// ---------- security ----------
+
+const SEV = ['critical', 'high', 'moderate', 'low'];
+/** Vulnerabilities of an audit summary at rank `min` or worse (3 = critical only, 0 = all). */
+const vulnCount = (a, min = 0) => (a ? SEV.slice(0, 4 - min).reduce((n, k) => n + (a[k] || 0), 0) : 0);
+const sevBadge = (sev) => h('span', { class: 'badge sev-' + sev }, sev);
+const majorOf = (v) => Number(String(v || '').replace(/^[^\d]*/, '').split('.')[0]);
+const UPGRADE = { npm: 'npm install', pnpm: 'pnpm add', yarn: 'yarn add', bun: 'bun add' };
+
+function securityTab(app) {
+  const box = h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'Loading…'));
+  const scan = h('button', { class: 'btn primary', disabled: !app.online || !app.last_sha, onclick: () => act(scan, async () => draw(await api(`/api/apps/${app.id}/security`, { method: 'POST' })), 'Scan finished') }, 'Scan now');
+  const draw = (d) => {
+    const r = d.report;
+    if (!r) return box.replaceChildren(empty('Not scanned yet', app.last_sha ? 'Dependencies are checked after every deploy and once a day. Scan now to see them.' : 'Deploy the app first: the scan reads its installed dependencies.', scan));
+    const count = (k) => r.vulns.filter((v) => v.severity === k).length;
+    const cmd = UPGRADE[r.pm] || 'npm install';
+    const deps = Object.entries(r.direct).map(([name, dep]) => {
+      const latest = d.latest?.[name];
+      const lv = latest?.version;
+      const state = latest?.deprecated ? ['red', 'deprecated'] : !dep.installed ? ['', 'not installed'] : !lv ? ['', '—'] : lv === dep.installed ? ['', 'up to date'] : majorOf(lv) > majorOf(dep.installed) ? ['blue', 'major update'] : ['blue', 'update'];
+      return { name, dep, lv, state };
+    }).sort((a, b) => (a.state[1] === 'up to date') - (b.state[1] === 'up to date') || a.name.localeCompare(b.name));
+    const outdated = deps.filter((x) => x.state[0]);
+    const safe = deps.filter((x) => x.state[1] === 'update');
+    box.replaceChildren(...[
+      h('div', { class: 'stats' }, SEV.map((k) => statCard(k[0].toUpperCase() + k.slice(1), h('span', { class: count(k) && k !== 'low' ? 'sev-' + k : '' }, String(count(k)))))),
+      r.error ? h('div', { class: 'alert-row' }, h('span', { class: 'dot warn' }), h('span', { class: 'grow' }, r.error)) : null,
+      h('div', { class: 'section' }, h('div', { class: 's-head' }, h('div', {}, h('h2', {}, `Vulnerabilities · ${r.vulns.length}`), h('p', { class: 'muted small' }, `${r.packages} installed packages (${r.pm}, direct and transitive) checked against the npm advisory database, the one npm audit uses. Scanned ${ago(d.ts)}, then after every deploy and daily.`)), scan),
+        r.vulns.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Severity', 'Package', 'Advisory', 'Affected'].map((t) => h('th', {}, t)))),
+          h('tbody', {}, r.vulns.map((v) => h('tr', {},
+            h('td', {}, sevBadge(v.severity)),
+            h('td', {}, h('span', { class: 'row nowrap mono' }, `${v.name}@${v.version}`, r.direct[v.name] ? h('span', { class: 'badge', title: 'Listed in package.json' }, 'direct') : null)),
+            h('td', {}, /^https:\/\//.test(v.url) ? h('a', { href: v.url, target: '_blank', rel: 'noopener noreferrer' }, v.title) : v.title),
+            h('td', { class: 'mono small muted nowrap' }, v.range))))))
+          : h('div', { class: 'all-good' }, icon('check', 18), r.error ? 'No result (see above).' : 'No known vulnerability.')),
+      h('div', { class: 'section' }, h('div', { class: 's-head' }, h('div', {}, h('h2', {}, `Dependencies · ${deps.length}`, outdated.length ? h('span', { class: 'muted' }, ` · ${outdated.length} to update`) : null),
+        h('p', { class: 'muted small' }, 'Updates go through Git, so the next deploy keeps them: update in the repository, commit the lockfile and push. Renovate or Dependabot can open those pull requests for you.'))),
+        deps.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Package', 'Wanted', 'Installed', 'Latest', ''].map((t) => h('th', {}, t)))),
+          h('tbody', {}, deps.map(({ name, dep, lv, state }) => h('tr', {},
+            h('td', {}, h('span', { class: 'row nowrap mono' }, name, dep.dev ? h('span', { class: 'badge off' }, 'dev') : null)),
+            h('td', { class: 'mono small muted' }, dep.wanted), h('td', { class: 'mono small' }, dep.installed || '—'), h('td', { class: 'mono small' }, lv || '—'),
+            h('td', { class: 'num nowrap' }, state[0] ? h('span', { class: 'badge ' + state[0] }, state[1]) : h('span', { class: 'dim small' }, state[1]))))))) : h('div', { class: 's-body muted' }, 'No dependencies in package.json.'),
+        safe.length > 0 ? h('div', { class: 's-foot' }, h('span', { class: 'dim small' }, 'Updates within the same major version, usually safe:'),
+          code(`${cmd} ${safe.map((x) => `${x.name}@^${x.lv}`).join(' ')}`)) : null)].filter(Boolean));
+  };
+  api(`/api/apps/${app.id}/security`).then(draw, (e) => box.replaceChildren(empty('Cannot load the report', e.message)));
+  return box;
+}
+
 function firewallEditor(app, refresh) {
   const rows = h('div', {});
   const addRow = (r = { port: app.spec.port || '', proto: 'tcp', source: '' }) => {
@@ -1016,6 +1172,40 @@ async function activityPage() {
 
 // ---------- settings ----------
 
+function exportConfigBtn() {
+  return h('button', { class: 'btn', type: 'button', onclick: () => {
+    const pw = h('input', { type: 'password', autocomplete: 'current-password' });
+    const pass = h('input', { type: 'password', autocomplete: 'new-password', minlength: 12 });
+    const go = h('button', { class: 'btn primary', type: 'button', onclick: () => act(go, async () => {
+      const r = await api('/api/config/export', { method: 'POST', body: { password: pw.value, passphrase: pass.value } });
+      download(r.filename, r.content);
+      d.close();
+    }, 'Configuration exported (recorded in the activity log)') }, 'Export');
+    const d = modal('Export the configuration', h('div', { class: 'stack' },
+      h('p', { class: 'muted' }, 'The file holds every secret of this panel (environment variables, deploy key): it is always encrypted. Keep the passphrase apart from the file.'),
+      field('Your password', pw), field('Encryption passphrase', pass, 'At least 12 characters. Needed to import the file. By hand: openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -a -A -in FILE')), go);
+  } }, 'Export…');
+}
+
+function importConfigBtn() {
+  return h('button', { class: 'btn', type: 'button', onclick: () => {
+    const file = h('input', { type: 'file', accept: '.enc,text/plain' });
+    const pass = h('input', { type: 'password', autocomplete: 'off' });
+    const out = h('div', {});
+    const go = h('button', { class: 'btn primary', type: 'button', onclick: () => act(go, async () => {
+      if (!file.files[0]) throw new Error('Choose a file');
+      const r = await api('/api/config/import', { method: 'POST', body: { passphrase: pass.value, content: await file.files[0].text() } });
+      refreshSide();
+      const list = (t, xs) => xs.length ? h('div', {}, h('h3', {}, `${t} · ${xs.length}`), h('p', { class: 'small muted' }, xs.join(', '))) : null;
+      out.replaceChildren(h('div', { class: 'stack' }, list('Hosts created', r.hosts_created), list('Apps created', r.apps_created), list('Skipped', r.skipped),
+        !r.hosts_created.length && !r.apps_created.length ? h('p', { class: 'muted' }, 'Nothing new: everything in the file already exists here.') : null));
+    }, 'Configuration imported') }, 'Import');
+    modal('Import a configuration', h('div', { class: 'stack' },
+      h('p', { class: 'muted' }, 'Merges an export into this panel. Hosts that do not exist yet are created and wait for their agent: install it with NEXTPANE_NAME set to the host name (the Ansible role does that). Then deploy the apps.'),
+      field('Export file', file), field('Passphrase', pass), out), go);
+  } }, 'Import…');
+}
+
 async function settingsPage() {
   const [sys, { keys }, settings, { keys: library }, gitKey] = await Promise.all([api('/api/system'), api('/api/enroll-keys'), api('/api/settings'), api('/api/ssh-keys'), api('/api/git-key')]);
   const rotate = h('button', { class: 'btn', type: 'button', onclick: async () => {
@@ -1062,7 +1252,7 @@ async function settingsPage() {
   };
   fmt.addEventListener('change', syncFmt);
   syncFmt();
-  const labels = { deploy_failed: 'Deployment failed', deploy_success: 'Deployment succeeded', host_offline: 'Host offline (after 1 minute)', host_online: 'Host back online' };
+  const labels = { deploy_failed: 'Deployment failed', deploy_success: 'Deployment succeeded', host_offline: 'Host offline (after 1 minute)', host_online: 'Host back online', app_crash: 'App crashed and restarted (at most every 15 min per app)', security: 'New critical/high vulnerability in an app, new OS security updates' };
   const evs = Object.fromEntries(settings.events.map((e) => [e, h('input', { type: 'checkbox', checked: n.url ? n.events.includes(e) : e !== 'deploy_success' })]));
   const readN = () => ({ notifications: { url: url.value.trim(), format: fmt.value, room: room.value.trim(), token: mtoken.value.trim(), events: Object.entries(evs).filter(([, c]) => c.checked).map(([e]) => e) } });
   const saveN = h('button', { class: 'btn primary', type: 'button', onclick: () => act(saveN, () => api('/api/settings', { method: 'PUT', body: readN() }), 'Notifications saved') }, 'Save');
@@ -1102,6 +1292,8 @@ async function settingsPage() {
         } }, 'Forget')))))) : h('div', { class: 's-body muted' }, 'No saved keys.'),
       h('div', { class: 's-body' }, h('div', { class: 'form' }, field('Name', libName), h('div', { class: 'full' }, field('Public key', libKey)))),
       h('div', { class: 's-foot' }, h('span', { class: 'dim small' }, 'Public key only (the .pub file).'), libAdd)),
+    section('Backup & migration', 'One encrypted file with the hosts, apps, environment variables, SSH keys, deploy key and notifications: to move to a new panel or keep a backup. Importing merges a file into this panel: existing hosts and apps are kept, missing hosts wait for their agent.', null,
+      [h('span', { class: 'dim small' }, 'The database backup (nextpane.db + secret.key) remains the way to restore everything, deployment history included.'), h('div', { class: 'row' }, importConfigBtn(), exportConfigBtn())]),
     section('Password', null, h('div', { class: 'form' }, field('Current password', cur), field('New password', nw, 'At least 10 characters. Signs out every session.')), [h('span', {}), pw])));
 }
 

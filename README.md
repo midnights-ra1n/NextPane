@@ -28,7 +28,12 @@ gives you a black, quiet dashboard to see what each app costs the host.
 | **SSH keys** | Manage `authorized_keys` of the dedicated `nextpane` user on each host. |
 | **Firewall** | Per-app inbound rules on **ufw, firewalld, nftables or iptables**, auto-detected, cleaned up with the app. |
 | **Dashboard** | Sidebar UI with a fleet overview, a "needs attention" panel (offline hosts, failed deploys, full disks, apps near their memory limit, outdated agents), all apps and all deployments across hosts, a <kbd>⌘K</kbd> command palette and the audit log. |
-| **Rollbacks & copies** | Redeploy any previous commit in one click; duplicate an app (settings, firewall rules, env) to another host. |
+| **Rollbacks & copies** | Instant rollback to any of the last 3 releases (no rebuild), redeploy any older commit; duplicate an app (settings, firewall rules, env) to another host. |
+| **Release command & persistent data** | Run migrations before the new version starts; keep uploads or SQLite files across deploys. |
+| **Dependency security** | Known vulnerabilities (npm advisory database) of every app, after each deploy and daily; outdated and deprecated dependencies; optional deploy gate on critical/high CVEs. |
+| **Host security** | Pending OS security updates and end-of-life / vulnerable Node.js versions per host. |
+| **Crash detection** | Crash restarts and OOM kills per app, in the UI and as notifications. |
+| **Import** | Find PM2, systemd and folder apps already on a host and take them over (settings and env); create hosts in bulk from a list or an Ansible inventory; export / import the whole configuration (encrypted) to move to a new panel. |
 | **Discord bots** | discord.js bots are detected automatically: bot identity, status and diagnostics from the logs (invalid token, missing intents…), servers (leave), global slash commands (delete), invite link builder. |
 | **Notifications** | Slack, Discord, Mattermost, Matrix or generic JSON webhook on failed/succeeded deployments and hosts going offline or coming back. |
 | **Cache** | One-click cache clear (e.g. `.next/cache`) followed by a restart. |

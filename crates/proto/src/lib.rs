@@ -52,6 +52,44 @@ pub enum Command {
     SshKeys { keys: Vec<String> },
     /// `files` maps release asset names to sha256; the agent picks the one for its arch/install method.
     SelfUpdate { base_url: String, version: String, files: BTreeMap<String, String> },
+    /// Switch `current` back to a release still on disk (no rebuild) and restart.
+    Rollback { app: AppSpec, env: Vec<EnvVar>, sha: String },
+    /// Known vulnerabilities and direct dependencies of the live release; `data` is an `AuditReport`.
+    Audit { app: String },
+    /// Pending OS package updates; `data` is a `HostUpdates`.
+    HostUpdates,
+    /// Node.js apps already on the host outside NextPane (PM2, systemd, project folders);
+    /// `data` is a `Vec<Found>`.
+    Discover,
+}
+
+/// Features an agent supports beyond the original command set, announced in `HostInfo::caps`.
+/// Agents older than this list announce nothing: the panel refuses what they would silently ignore.
+pub const CAPS: &[&str] = &["rollback", "release_cmd", "shared_paths", "audit", "audit_gate", "host_updates", "discover"];
+
+impl Command {
+    /// Capabilities the agent needs to run this command correctly.
+    pub fn needs(&self) -> Vec<&'static str> {
+        let spec = match self {
+            Command::Rollback { .. } => return vec!["rollback"],
+            Command::Audit { .. } => return vec!["audit"],
+            Command::HostUpdates => return vec!["host_updates"],
+            Command::Discover => return vec!["discover"],
+            Command::Deploy { app, .. } => app,
+            _ => return vec![],
+        };
+        let mut n = vec![];
+        if !spec.release_cmd.is_empty() {
+            n.push("release_cmd");
+        }
+        if !spec.shared_paths.is_empty() {
+            n.push("shared_paths");
+        }
+        if !spec.audit_gate.is_empty() {
+            n.push("audit_gate");
+        }
+        n
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -73,6 +111,12 @@ pub struct HostInfo {
     /// Local address the agent uses to reach the panel (apps are served on <ip>:<port>).
     #[serde(default)]
     pub ip: String,
+    /// See `CAPS`.
+    #[serde(default)]
+    pub caps: Vec<String>,
+    /// `node --version` with the apps' PATH (e.g. `v22.11.0`), empty when Node.js is missing.
+    #[serde(default)]
+    pub node: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -108,6 +152,18 @@ pub struct AppMetrics {
     /// Framework detected from the deployed package.json (Next.js, Nuxt, Vue...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framework: Option<String>,
+    /// Commit (12 chars) of the release `current` points to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// Commits (12 chars) of the releases still on disk, newest first: instant rollback targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub releases: Vec<String>,
+    /// Automatic restarts since the app was last started on purpose (systemd NRestarts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<u32>,
+    /// How the process last ended (systemd Result: success, exit-code, signal, oom-kill...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -138,6 +194,138 @@ pub struct AppSpec {
     pub auto_deploy: bool,
     #[serde(default)]
     pub firewall: Vec<FwRule>,
+    /// Paths relative to the release kept across deploys (uploads, SQLite files...), symlinked into
+    /// every release from `apps/<name>/shared/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_paths: Vec<String>,
+    /// Run after the build, before the new release starts (e.g. database migrations). Failing aborts the deploy.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_cmd: String,
+    /// Fail the deploy when the installed dependencies have a known vulnerability of this severity or
+    /// worse: low | moderate | high | critical. Empty = never.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audit_gate: String,
+}
+
+pub const SEVERITIES: [&str; 4] = ["low", "moderate", "high", "critical"];
+
+/// 0 (low) to 3 (critical); unknown severities count as low.
+pub fn severity_rank(s: &str) -> usize {
+    SEVERITIES.iter().position(|x| *x == s).unwrap_or(0)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct AuditReport {
+    /// Distinct package@version installed in the release (whole tree).
+    pub packages: u32,
+    pub vulns: Vec<Vuln>,
+    /// package.json dependencies: name -> what is asked and what is installed.
+    pub direct: BTreeMap<String, Dependency>,
+    /// Package manager detected from the lockfile.
+    pub pm: String,
+    /// Set when the advisory database could not be reached (the dependency list is still valid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Vuln {
+    pub name: String,
+    pub version: String,
+    /// Advisory id in the npm registry, with its GitHub advisory URL.
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub severity: String,
+    /// Affected range, e.g. `>=1.0.0 <1.2.6`.
+    pub range: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Dependency {
+    pub wanted: String,
+    pub installed: Option<String>,
+    pub dev: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HostUpdates {
+    /// apt | dnf | yum
+    pub manager: String,
+    pub total: u32,
+    pub security: u32,
+    /// Names of the packages with a security update (at most 50).
+    pub packages: Vec<String>,
+}
+
+/// An app found on a host, ready to become a NextPane app.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Found {
+    /// pm2 | systemd | folder
+    pub source: String,
+    /// Suggested NextPane name (valid app name).
+    pub name: String,
+    /// Process name in PM2 or unit name in systemd.
+    #[serde(default)]
+    pub process: String,
+    pub dir: String,
+    pub repo: String,
+    pub branch: String,
+    pub port: Option<u16>,
+    pub start_cmd: String,
+    /// User the app runs as today.
+    pub user: String,
+    pub pm: String,
+    pub framework: Option<String>,
+    pub running: bool,
+    /// Command that stops the old process once the NextPane copy works.
+    pub stop_hint: String,
+    /// From the process manager and the project's `.env` file.
+    pub env: Vec<EnvVar>,
+}
+
+/// Lowercase, `[a-z0-9-]`, at most 24 characters: a valid app name made from anything.
+pub fn app_name_from(s: &str) -> String {
+    let mut n: String = s.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    while n.contains("--") {
+        n = n.replace("--", "-");
+    }
+    let n: String = n.trim_matches('-').chars().take(24).collect();
+    let n = n.trim_end_matches('-').to_string();
+    if n.is_empty() { "app".into() } else { n }
+}
+
+fn parse_semver(v: &str) -> Option<(u64, u64, u64, bool)> {
+    let v = v.trim().trim_start_matches(['v', '=']);
+    let (core, pre) = match v.split_once(['-', '+']) {
+        Some((c, rest)) => (c, v.as_bytes()[c.len()] == b'-' && !rest.is_empty()),
+        None => (v, false),
+    };
+    let mut n = core.split('.').map(|x| x.parse::<u64>());
+    let r = (n.next()?.ok()?, n.next().unwrap_or(Ok(0)).ok()?, n.next().unwrap_or(Ok(0)).ok()?);
+    // A prerelease sorts before its release: 1.2.3-beta < 1.2.3.
+    Some((r.0, r.1, r.2, !pre))
+}
+
+/// Does `version` fall in a node-semver range made of `||` alternatives of space-separated
+/// comparators (`>=1.0.0 <1.2.6 || 2.0.0`), the form npm advisories use? None when it cannot tell.
+// shortcut: no hyphen ranges, x-ranges, ~ or ^ (advisory ranges do not use them); extend if parsing fails.
+pub fn semver_satisfies(version: &str, range: &str) -> Option<bool> {
+    let v = parse_semver(version)?;
+    let mut any = false;
+    for alt in range.split("||") {
+        let mut ok = true;
+        for c in alt.split_whitespace() {
+            if c == "*" {
+                continue;
+            }
+            let (op, rest) = ["<=", ">=", "<", ">", "="].iter().find_map(|op| c.strip_prefix(op).map(|r| (*op, r))).unwrap_or(("=", c));
+            let b = parse_semver(rest)?;
+            ok &= match op { "<=" => v <= b, ">=" => v >= b, "<" => v < b, ">" => v > b, _ => v == b };
+        }
+        any |= ok;
+    }
+    Some(any)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -216,11 +404,18 @@ impl AppSpec {
         no_ctrl("install_cmd", &self.install_cmd)?;
         no_ctrl("build_cmd", &self.build_cmd)?;
         no_ctrl("start_cmd", &self.start_cmd)?;
+        no_ctrl("release_cmd", &self.release_cmd)?;
+        if !self.audit_gate.is_empty() && !SEVERITIES.contains(&self.audit_gate.as_str()) {
+            return Err("audit gate: low, moderate, high or critical".into());
+        }
         if self.cpu_percent == Some(0) || self.memory_mb == Some(0) {
             return Err("limits must be > 0".into());
         }
         if let Some(p) = self.cache_paths.iter().find(|p| !valid_rel_path(p)) {
             return Err(format!("cache path '{p}' must be relative, without '..'"));
+        }
+        if let Some(p) = self.shared_paths.iter().find(|p| !valid_rel_path(p) || *p == "node_modules" || p.starts_with("node_modules/")) {
+            return Err(format!("shared path '{p}' must be relative, without '..', outside node_modules"));
         }
         for r in &self.firewall {
             if r.port == 0 || !(r.proto == "tcp" || r.proto == "udp") {
@@ -253,6 +448,25 @@ mod tests {
     }
 
     #[test]
+    fn semver() {
+        assert_eq!(semver_satisfies("1.2.5", ">=1.0.0 <1.2.6"), Some(true));
+        assert_eq!(semver_satisfies("1.2.6", ">=1.0.0 <1.2.6"), Some(false));
+        assert_eq!(semver_satisfies("4.17.21", "<4.17.5"), Some(false));
+        assert_eq!(semver_satisfies("4.17.23", ">=4.0.0 <=4.17.23"), Some(true));
+        assert_eq!(semver_satisfies("2.1.0", "<1.0.0 || >=2.0.0 <2.1.1"), Some(true));
+        assert_eq!(semver_satisfies("1.5.0", "<1.0.0 || >=2.0.0 <2.1.1"), Some(false));
+        assert_eq!(semver_satisfies("3.0.0", "*"), Some(true));
+        assert_eq!(semver_satisfies("1.2.3-beta.1", "<1.2.3"), Some(true));
+        assert_eq!(semver_satisfies("1.2.3", "~1.2"), None);
+        assert_eq!(severity_rank("critical"), 3);
+        for (raw, want) in [("My_Site.com", "my-site-com"), ("--x--", "x"), ("", "app"), ("@scope/api server", "scope-api-server")] {
+            assert_eq!(app_name_from(raw), want);
+            assert!(valid_app_name(&app_name_from(raw)));
+        }
+        assert!(valid_app_name(&app_name_from(&"a-".repeat(30))));
+    }
+
+    #[test]
     fn validation() {
         assert!(spec().validate().is_ok());
         for bad in ["", "-x", "Web", "a_b", "abcdefghijklmnopqrstuvwxy"] {
@@ -263,6 +477,13 @@ mod tests {
         assert!(AppSpec { start_cmd: "node a\nUser=root".into(), ..spec() }.validate().is_err());
         assert!(AppSpec { cache_paths: vec!["../etc".into()], ..spec() }.validate().is_err());
         assert!(AppSpec { cache_paths: vec![".next/cache".into()], ..spec() }.validate().is_ok());
+        assert!(AppSpec { shared_paths: vec!["public/uploads".into()], ..spec() }.validate().is_ok());
+        assert!(AppSpec { shared_paths: vec!["../data".into()], ..spec() }.validate().is_err());
+        assert!(AppSpec { shared_paths: vec!["node_modules".into()], ..spec() }.validate().is_err());
+        assert!(AppSpec { release_cmd: "npx prisma migrate deploy\nUser=root".into(), ..spec() }.validate().is_err());
+        let deploy = |s: AppSpec| Command::Deploy { app: s, env: vec![], sha: None }.needs();
+        assert!(deploy(spec()).is_empty());
+        assert_eq!(deploy(AppSpec { release_cmd: "x".into(), shared_paths: vec!["d".into()], ..spec() }), ["release_cmd", "shared_paths"]);
         assert!(valid_cidr("10.0.0.0/8") && valid_cidr("::1") && valid_cidr("2001:db8::/32"));
         assert!(!valid_cidr("10.0.0.0/33") && !valid_cidr("any") && !valid_cidr("1.2.3.4; rm"));
         assert!(validate_env(&[EnvVar { key: "1A".into(), value: "x".into() }]).is_err());

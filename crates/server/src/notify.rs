@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-pub const EVENTS: [&str; 4] = ["deploy_failed", "deploy_success", "host_offline", "host_online"];
+pub const EVENTS: [&str; 6] = ["deploy_failed", "deploy_success", "host_offline", "host_online", "app_crash", "security"];
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Notifications {
@@ -105,13 +105,17 @@ fn validate(n: &Notifications) -> Result<(), ApiErr> {
 }
 
 pub async fn put_settings(State(st): State<St>, _: User, Json(p): Json<SettingsPut>) -> Result<Json<Value>, ApiErr> {
-    let n = keep_token(&st, p.notifications);
-    validate(&n)?;
-    let sealed = crypto::seal(&st.key, &serde_json::to_string(&n).unwrap());
+    save(&st, &keep_token(&st, p.notifications))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub fn save(st: &St, n: &Notifications) -> Result<(), ApiErr> {
+    validate(n)?;
+    let sealed = crypto::seal(&st.key, &serde_json::to_string(n).unwrap());
     let db = st.db.lock().unwrap();
     db.execute("INSERT INTO settings (key, value) VALUES ('notifications', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![sealed])?;
     audit(&db, "settings.notifications", &format!("{} events, format {}", n.events.len(), n.format));
-    Ok(Json(json!({ "ok": true })))
+    Ok(())
 }
 
 /// Sends a test message with the submitted (possibly unsaved) settings.

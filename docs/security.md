@@ -40,9 +40,24 @@ Inside the agent, every filesystem write under `/var/lib/nextpane` (owned by `ne
   read-only access rather than to your personal account (which can also push). *Rotate key* replaces it
   everywhere at once. *Use my own key* imports an existing private key instead (OpenSSH format, no
   passphrase, audit-logged by fingerprint, never displayed again): every host then holds that key.
+- **Configuration exports** (*Settings › Backup & migration*) hold every secret of the panel: password
+  re-entry, mandatory passphrase (12+ characters), same encryption as env exports, audit-logged.
+- **Importing an existing app** reads its variables on the host; only their names reach the browser.
 - **App keys** (optional) are generated on the host; the private key never transits.
 - The audit log records enrollments, deployments, env changes (keys only, never values), exports,
   SSH keys, deletions and updates.
+
+## Outgoing requests
+
+Besides the release channel and notification webhooks, the panel and agents contact:
+
+| Who | Where | What is sent | Why |
+|---|---|---|---|
+| Agent (as `nextpane`, with curl) | `registry.npmjs.org` | names and versions of the installed packages | dependency audit |
+| Panel | `registry.npmjs.org` | names of direct dependencies | latest versions (*Security* tab) |
+| Panel | `nodejs.org`, `raw.githubusercontent.com` | nothing | Node.js release list and schedule |
+
+Private package names (`@company/…`) are part of the audit request, as with `npm audit`.
 
 ## Transport
 

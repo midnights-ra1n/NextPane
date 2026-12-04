@@ -57,6 +57,7 @@ pub async fn system(State(st): State<St>, _: User) -> Json<Value> {
         "version": VERSION,
         "install": st.cfg.install,
         "updates_enabled": !st.cfg.release_url.is_empty(),
+        "release_url": st.cfg.release_url,
         "latest": latest,
         "update_available": latest.as_deref().is_some_and(|l| is_newer(l, VERSION)),
         "error": m.err().map(|e| e.1),

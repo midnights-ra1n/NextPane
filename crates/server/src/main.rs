@@ -6,7 +6,9 @@ mod crypto;
 mod db;
 mod discord;
 mod hub;
+mod import;
 mod notify;
+mod security;
 mod tls;
 mod update;
 
@@ -68,6 +70,12 @@ pub struct Ctx {
     pub setup_code: Mutex<Option<String>>,
     /// Hosts we sent a "host_offline" notification for (so we announce when they come back).
     pub offline_notified: Mutex<std::collections::HashSet<i64>>,
+    /// Node.js release schedule and release list: (fetched at, schedule.json, index.json).
+    pub node_releases: Mutex<Option<(i64, serde_json::Value, Vec<serde_json::Value>)>>,
+    /// Latest version of npm packages: name -> (fetched at, {version, deprecated}).
+    pub npm_latest: Mutex<HashMap<String, (i64, serde_json::Value)>>,
+    /// Last "app_crash" notification per (host, app), for rate limiting.
+    pub crash_notified: Mutex<HashMap<(i64, String), i64>>,
     /// Set when the panel uses its self-signed certificate.
     pub tls_pin: Option<tls::Pin>,
 }
@@ -171,6 +179,9 @@ async fn main() {
         manifest: Default::default(),
         setup_code: Mutex::new(setup_code),
         offline_notified: Default::default(),
+        crash_notified: Default::default(),
+        node_releases: Default::default(),
+        npm_latest: Default::default(),
         tls_pin,
     });
 
@@ -196,6 +207,14 @@ async fn main() {
         .route("/api/settings/test", post(notify::test))
         .route("/api/apps/{id}", get(api::app).put(api::update_app).delete(api::delete_app))
         .route("/api/apps/{id}/deploy", post(api::deploy))
+        .route("/api/apps/{id}/rollback", post(api::rollback))
+        .route("/api/apps/{id}/security", get(security::get_app).post(security::run_app))
+        .route("/api/hosts/{id}/updates", post(security::run_host))
+        .route("/api/hosts/{id}/discover", get(import::discover))
+        .route("/api/hosts/{id}/import", post(import::import_app))
+        .route("/api/hosts/import", post(import::import_hosts))
+        .route("/api/config/export", post(import::export_config))
+        .route("/api/config/import", post(import::import_config))
         .route("/api/apps/{id}/action", post(api::action))
         .route("/api/apps/{id}/cache", post(api::clear_cache))
         .route("/api/apps/{id}/logs", get(api::logs))
@@ -215,8 +234,9 @@ async fn main() {
         .route("/agent/ws", get(hub::ws))
         .route("/install.sh", get(install_sh))
         .fallback(static_file)
-        .with_state(st);
+        .with_state(st.clone());
 
+    security::spawn(st.clone());
     let scheme = if tls_cfg.is_some() { "https" } else { "http" };
     println!("nextpane-server {VERSION} listening on {scheme}://{listen}");
     match tls_cfg {

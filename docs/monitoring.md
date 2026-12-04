@@ -24,7 +24,10 @@ exactly how much of the host the apps use. The UI always splits a resource in tw
 | Network | `/proc/net/dev` | Bytes/s in and out, all interfaces except loopback. |
 | Uptime, swap | `/proc/uptime`, `/proc/meminfo` | |
 
-App status (running/stopped) comes from the cgroup (`cgroup.events`: `populated 1`).
+App status (running/stopped) comes from the cgroup (`cgroup.events`: `populated 1`). Once a minute, a
+single `systemctl show` reads for every app how many times systemd restarted it after a crash
+(`NRestarts`, counted since the app was last started on purpose) and how its process last ended
+(`Result`: `oom-kill`, `exit-code`, `signal`…). Both are shown on the app page.
 
 ## Limits on the charts
 
@@ -40,7 +43,9 @@ NextPane focuses on the live picture.
 ## Alerts and notifications
 
 The **Overview** page lists what needs attention: offline hosts, failed deployments, stopped apps,
-disks above 85 %, hosts above 90 % memory, apps above 90 % of their memory limit and outdated agents.
+disks above 85 %, hosts above 90 % memory, apps with critical/high vulnerabilities, hosts with OS
+security updates or an end-of-life / vulnerable Node.js, apps above 90 % of their memory limit, apps that crashed
+and were restarted (with the reason, e.g. out of memory) and outdated agents.
 
 To be told without opening the panel, set a webhook in **Settings → Notifications**:
 
@@ -52,7 +57,22 @@ To be told without opening the panel, set a webhook in **Settings → Notificati
 | Generic JSON | `{"event": "deploy_failed", "message": "…", "ts": 1700000000}` |
 
 Events: `deploy_failed`, `deploy_success`, `host_offline` (sent after one minute without the agent, so
-agent restarts and updates stay quiet) and `host_online` (only after an offline notification). The URL
+agent restarts and updates stay quiet), `host_online` (only after an offline notification) and
+`app_crash` (systemd restarted an app after a crash; at most one message per app every 15 minutes) and
+`security` (new critical/high vulnerability in an app's dependencies, new OS security updates on a host).
+
+## Host security
+
+Once a day (and with *Host › Settings › OS updates › Check now*) the agent counts the pending OS
+updates and the security ones, from the package manager's cache: `apt list --upgradable` (packages
+from a `*-security` suite) or `dnf/yum -C updateinfo list --security`. It does not refresh the cache:
+`apt-daily.timer` / `dnf-makecache.timer` do. Installing updates stays your call (unattended-upgrades,
+dnf-automatic, Ansible).
+
+The agent also reports the host's `node --version`. The panel compares it with the Node.js release
+schedule and release list (`github.com/nodejs/Release`, `nodejs.org/dist/index.json`, fetched once a
+day): **end-of-life** versions and versions with a newer **security release** in the same major line
+show up in *Needs attention*. The URL
 is stored encrypted, and **Send test** checks it before you save.
 
 **Matrix:** set the homeserver URL (e.g. `https://matrix.org`), the room ID (`!abc:example.org`, in

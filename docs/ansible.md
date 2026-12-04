@@ -49,6 +49,10 @@ ansible-playbook playbooks/agent.yml --ask-vault-pass
 `playbooks/agent.yml` targets the `nextpane` group, 20 hosts at a time (`serial: 20`). Hosts appear in
 the panel as soon as their agent connects.
 
+To see the hosts (and prepare their apps) before the rollout, paste the inventory into
+*Hosts › Import hosts*: each host waits for the agent announcing its inventory name (`nextpane_name`).
+The dialog also prints an inventory with a fresh enrollment key.
+
 ## Variables
 
 | Variable | Default | Description |
@@ -56,6 +60,7 @@ the panel as soon as their agent connects.
 | `nextpane_state` | `present` | `present` installs/upgrades, `absent` uninstalls. |
 | `nextpane_server_url` | `""` | Panel WebSocket URL, `wss://<panel>/agent/ws`. Required. |
 | `nextpane_enroll_token` | `""` | Enrollment key (`npk_…`). Vault it. |
+| `nextpane_name` | `{{ inventory_hostname }}` | Name announced at enrollment: a host imported in the panel under that name (*Hosts › Import hosts*) is taken over. |
 | `nextpane_server_fingerprint` | `""` | Only when the panel uses its self-signed certificate: its sha256 (shown in *Add host* and in the panel logs). |
 | `nextpane_release_url` | `""` | Release base URL. Required. |
 | `nextpane_version` | `latest` | `latest` or a pinned version (`"0.2.0"`). |

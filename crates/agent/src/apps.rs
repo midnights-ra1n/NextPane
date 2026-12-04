@@ -55,7 +55,7 @@ fn unit_name(name: &str) -> String {
 fn env_path(name: &str) -> String {
     format!("{ENV_DIR}/{name}.env")
 }
-fn path_var() -> String {
+pub fn path_var() -> String {
     std::env::var("NEXTPANE_PATH").unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into())
 }
 
@@ -79,6 +79,10 @@ pub fn handle(cmd: Command) -> Out {
         Command::DeployKey { app } => { check(&app)?; logged(|log| deploy_key(log, &app).map(Some)) }
         Command::SshKeys { keys } => logged(|log| authorized_keys(log, &keys).map(|_| None)),
         Command::SelfUpdate { base_url, version, files } => crate::update::run(&base_url, &version, &files).map(|o| (o, None)),
+        Command::Rollback { app, env, sha } => logged(|log| rollback(log, &app, &env, &sha).map(Some)),
+        Command::Audit { app } => { check(&app)?; crate::security::audit(&app) }
+        Command::HostUpdates => crate::security::host_updates(),
+        Command::Discover => crate::discover::discover(),
     }
 }
 
@@ -120,7 +124,7 @@ fn user_ids() -> Result<(u32, u32), String> {
 }
 
 /// A process running as the app user (std drops supplementary groups when switching uid as root).
-fn as_user(prog: &str) -> Result<Cmd, String> {
+pub fn as_user(prog: &str) -> Result<Cmd, String> {
     let (uid, gid) = user_ids()?;
     let mut c = Cmd::new(prog);
     c.uid(uid).gid(gid).env_clear().env("HOME", HOME).env("PATH", path_var()).env("GIT_TERMINAL_PROMPT", "0").current_dir(HOME);
@@ -168,7 +172,7 @@ fn write_env(name: &str, env: &[EnvVar]) -> Result<(), String> {
     fs::rename(&tmp, env_path(name)).map_err(|e| e.to_string())
 }
 
-fn package_manager(dir: &Path) -> &'static str {
+pub fn package_manager(dir: &Path) -> &'static str {
     if dir.join("pnpm-lock.yaml").exists() {
         "pnpm"
     } else if dir.join("yarn.lock").exists() {
@@ -349,6 +353,7 @@ fn deploy(log: &mut String, spec: &AppSpec, env: &[EnvVar], want: Option<&str>) 
     log.push_str(&format!("$ checkout {sha}\n"));
     user_sh(log, "mkdir -p \"$2\" && cd \"$2\" && git --git-dir=\"$1/repo.git\" --work-tree=. checkout -f \"$3\" -- .", &[&ds, &rs, &sha])?;
 
+    link_shared(log, spec, &ds, &rs)?;
     if let Some((name, _)) = package_json(&rel).as_ref().and_then(framework) {
         log.push_str(&format!("detected {name}\n"));
     }
@@ -356,25 +361,77 @@ fn deploy(log: &mut String, spec: &AppSpec, env: &[EnvVar], want: Option<&str>) 
     if let Some(cmd) = install {
         build_step(log, spec, &rel, &cmd)?;
     }
+    if !spec.audit_gate.is_empty() {
+        crate::security::gate(log, spec, &rel)?;
+    }
     let build = Some(spec.build_cmd.clone()).filter(|c| !c.is_empty()).or_else(|| default_build(&rel));
     if let Some(cmd) = build {
         build_step(log, spec, &rel, &cmd)?;
     }
+    if !spec.release_cmd.is_empty() {
+        log.push_str("\nrelease command (the previous release is still serving):");
+        build_step(log, spec, &rel, &spec.release_cmd)?;
+    }
 
-    install_unit(log, spec, &rel)?;
-    user_sh(log, "ln -sfn \"$2\" \"$1/.current.tmp\" && mv -Tf \"$1/.current.tmp\" \"$1/current\"", &[&ds, &rs])?;
-    run(log, Cmd::new("systemctl").args(["enable", &unit_name(&spec.name)]))?;
-    run(log, Cmd::new("systemctl").args(["restart", &unit_name(&spec.name)]))?;
+    activate(log, spec, &ds, &rel)?;
     log.push_str(&format!("\nstarted {} at {}\n", spec.name, &sha[..12]));
 
     // Keep the newest releases (names start with a timestamp, so they sort chronologically).
-    let mut releases: Vec<String> = fs::read_dir(dir.join("releases")).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-    releases.sort();
-    for old in releases.iter().rev().skip(KEEP_RELEASES) {
+    for old in releases(&spec.name).iter().skip(KEEP_RELEASES) {
         let _ = user_sh(log, "rm -rf -- \"$1/releases/$2\"", &[&ds, old]);
     }
     log.push_str(&firewall::apply(&spec.name, &spec.firewall).unwrap_or_else(|e| format!("firewall: {e}\n")));
     Ok(sha)
+}
+
+/// Shared paths live in `<app>/shared/<path>` and are symlinked into the release. The first deploy
+/// seeds them with what the repository has at that path (file or directory), else an empty directory.
+fn link_shared(log: &mut String, spec: &AppSpec, ds: &str, rs: &str) -> Result<(), String> {
+    for p in &spec.shared_paths {
+        if !valid_rel_path(p) {
+            return Err(format!("invalid shared path '{p}'"));
+        }
+        user_sh(log, r#"s="$1/shared/$3"; r="$2/$3"
+if [ ! -e "$s" ]; then mkdir -p "$(dirname "$s")" && if [ -e "$r" ]; then mv "$r" "$s"; else mkdir -p "$s"; fi; fi &&
+rm -rf -- "$r" && mkdir -p "$(dirname "$r")" && ln -s "$s" "$r""#, &[ds, rs, p])?;
+        log.push_str(&format!("shared: {p}\n"));
+    }
+    Ok(())
+}
+
+/// Point `current` at `rel` (atomically), write the unit for it and restart the app.
+fn activate(log: &mut String, spec: &AppSpec, ds: &str, rel: &Path) -> Result<(), String> {
+    install_unit(log, spec, rel)?;
+    user_sh(log, "ln -sfn \"$2\" \"$1/.current.tmp\" && mv -Tf \"$1/.current.tmp\" \"$1/current\"", &[ds, &rel.to_string_lossy()])?;
+    run(log, Cmd::new("systemctl").args(["enable", &unit_name(&spec.name)]))?;
+    run(log, Cmd::new("systemctl").args(["restart", &unit_name(&spec.name)]))?;
+    Ok(())
+}
+
+/// Release folders (`<time>-<sha12>`), newest first.
+pub fn releases(name: &str) -> Vec<String> {
+    let mut r: Vec<String> = fs::read_dir(app_dir(name).join("releases")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    r.sort();
+    r.reverse();
+    r
+}
+
+/// Instant rollback: no fetch, no build, the release is already on disk.
+fn rollback(log: &mut String, spec: &AppSpec, env: &[EnvVar], sha: &str) -> Result<String, String> {
+    spec.validate()?;
+    validate_env(env)?;
+    if !valid_sha(sha) {
+        return Err(format!("invalid commit '{sha}'"));
+    }
+    let _busy = Busy::take(&spec.name)?;
+    let dir = app_dir(&spec.name);
+    let suffix = format!("-{}", &sha[..12]);
+    let rel = releases(&spec.name).into_iter().find(|r| r.ends_with(&suffix)).ok_or_else(|| format!("release {} is no longer on the host: redeploy that commit instead", &sha[..12]))?;
+    write_env(&spec.name, env)?;
+    log.push_str(&format!("$ switch to release {rel}\n"));
+    activate(log, spec, &dir.to_string_lossy(), &dir.join("releases").join(&rel))?;
+    log.push_str(&format!("\nrolled back {} to {}\n", spec.name, &sha[..12]));
+    Ok(sha.to_string())
 }
 
 fn configure(log: &mut String, spec: &AppSpec, env: &[EnvVar]) -> Result<(), String> {

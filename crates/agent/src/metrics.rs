@@ -10,6 +10,8 @@ pub struct Collector {
     app_cpu: HashMap<String, (u64, Instant)>,
     /// App disk usage, refreshed in the background every few minutes (walking node_modules is slow).
     pub disk: Arc<Mutex<HashMap<String, u64>>>,
+    /// systemd (NRestarts, Result) per app, refreshed every minute (one `systemctl show` for all apps).
+    pub units: Arc<Mutex<HashMap<String, (u32, String)>>>,
 }
 
 fn read(p: &str) -> String {
@@ -88,6 +90,7 @@ impl Collector {
 
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
         let disk = self.disk.lock().unwrap().clone();
+        let units = self.units.lock().unwrap().clone();
         self.app_cpu.retain(|k, _| apps.contains(k));
         for name in apps {
             let cg = format!("/sys/fs/cgroup/system.slice/nextpane-app-{name}.service");
@@ -104,6 +107,10 @@ impl Collector {
                 disk: disk.get(name).copied().unwrap_or(0),
                 discord_js: discord_js(name),
                 framework: framework(name),
+                release: fs::read_link(crate::apps::app_dir(name).join("current")).ok().and_then(|p| release_sha(&p.file_name()?.to_string_lossy())),
+                releases: crate::apps::releases(name).iter().filter_map(|r| release_sha(r)).collect(),
+                restarts: units.get(name).map(|u| u.0),
+                last_exit: units.get(name).map(|u| u.1.clone()),
             });
         }
         m
@@ -132,6 +139,33 @@ fn parse_version(pkg: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(pkg).ok()?;
     let v = v["version"].as_str()?;
     (!v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))).then(|| v.to_string())
+}
+
+/// `<time>-<sha12>` -> sha12.
+fn release_sha(dir: &str) -> Option<String> {
+    let sha = dir.rsplit_once('-')?.1;
+    (sha.len() == 12 && sha.bytes().all(|c| c.is_ascii_hexdigit())).then(|| sha.to_string())
+}
+
+/// Parse `systemctl show -p Id,NRestarts,Result <units>`: blocks separated by blank lines.
+fn parse_units(out: &str) -> HashMap<String, (u32, String)> {
+    out.split("\n\n")
+        .filter_map(|b| {
+            let get = |k: &str| b.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+            let name = get("Id")?.strip_prefix("nextpane-app-")?.strip_suffix(".service")?;
+            Some((name.to_string(), (get("NRestarts")?.parse().ok()?, get("Result").unwrap_or_default().to_string())))
+        })
+        .collect()
+}
+
+pub fn refresh_units(apps: &[String], map: &Mutex<HashMap<String, (u32, String)>>) {
+    if apps.is_empty() {
+        return;
+    }
+    let units: Vec<String> = apps.iter().map(|a| format!("nextpane-app-{a}.service")).collect();
+    if let Ok(o) = std::process::Command::new("systemctl").args(["show", "-p", "Id,NRestarts,Result"]).args(&units).output() {
+        *map.lock().unwrap() = parse_units(&String::from_utf8_lossy(&o.stdout));
+    }
 }
 
 pub fn dir_size(p: &Path) -> u64 {
@@ -165,5 +199,10 @@ mod tests {
         assert_eq!(parse_meminfo(mi)["MemAvailable"], 1024 * 1024);
         let net = "h1\nh2\n    lo: 999 0 0 0 0 0 0 0 999 0\n  eth0: 100 1 0 0 0 0 0 0 200 2\n";
         assert_eq!(parse_net(net), (100, 200));
+        let u = parse_units("Id=nextpane-app-web.service\nNRestarts=3\nResult=oom-kill\n\nId=nextpane-app-bot.service\nNRestarts=0\nResult=success\n");
+        assert_eq!(u["web"], (3, "oom-kill".to_string()));
+        assert_eq!(u["bot"].0, 0);
+        assert_eq!(release_sha("1733000000-3f9c2e0a1b2c").as_deref(), Some("3f9c2e0a1b2c"));
+        assert_eq!(release_sha("junk"), None);
     }
 }
