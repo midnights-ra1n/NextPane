@@ -20,6 +20,9 @@ fn detect() -> &'static str {
         "ufw"
     } else if out("firewall-cmd", &["--state"]).is_some_and(|o| o.trim() == "running") {
         "firewalld"
+    } else if out("iptables", &["-S", "INPUT"]).is_some_and(|o| ipt_filters(&o)) {
+        // An nft accept can't override an iptables(-nft) drop in another table: follow whoever filters.
+        "iptables"
     } else if out("nft", &["list", "tables"]).is_some() {
         "nftables"
     } else if out("iptables", &["-S", "INPUT"]).is_some() {
@@ -27,6 +30,11 @@ fn detect() -> &'static str {
     } else {
         "none"
     }
+}
+
+/// `iptables -S INPUT` shows a drop policy or rules: iptables is the host's real firewall.
+fn ipt_filters(s: &str) -> bool {
+    s.lines().any(|l| l.starts_with("-P INPUT DROP") || l.starts_with("-A INPUT"))
 }
 
 fn out(prog: &str, args: &[&str]) -> Option<String> {
@@ -195,5 +203,8 @@ mod tests {
         assert_eq!(rich_rule(&r), r#"rule family="ipv4" source address="10.0.0.0/8" port port="3000" protocol="tcp" accept"#);
         assert_eq!(ufw_args(&FwRule { source: None, ..r.clone() }).join(" "), "allow proto tcp from any to any port 3000");
         assert!(rich_rule(&FwRule { source: Some("::1".into()), ..r }).contains("ipv6"));
+        assert!(ipt_filters("-P INPUT DROP\n-P FORWARD DROP\n"));
+        assert!(ipt_filters("-P INPUT ACCEPT\n-A INPUT -j FW-INPUT\n"));
+        assert!(!ipt_filters("-P INPUT ACCEPT\n-P FORWARD DROP\n-A FORWARD -j DOCKER\n"));
     }
 }

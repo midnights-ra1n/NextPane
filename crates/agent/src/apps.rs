@@ -274,7 +274,7 @@ pub fn unit_file(spec: &AppSpec, default_start: &str) -> String {
     format!(
         "# Managed by NextPane, do not edit.\n[Unit]\nDescription=NextPane app {name}\nAfter=network.target\n\n\
 [Service]\nUser={USER}\nGroup={USER}\nWorkingDirectory={dir}/current\nEnvironment=NODE_ENV=production\nEnvironment=HOME={HOME}\n\
-Environment=PATH={path}\n{port}EnvironmentFile=-{env}\nExecStart=/bin/sh -c \"{start}\"\nRestart=on-failure\nRestartSec=3\n\
+Environment=PATH={path}\n{port}EnvironmentFile=-{env}\nExecStart=/bin/sh -c \"{start}\"\nSuccessExitStatus=143\nRestart=on-failure\nRestartSec=3\n\
 {limits}NoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=full\nProtectHome=yes\n\n[Install]\nWantedBy=multi-user.target\n",
         name = spec.name,
         dir = app_dir(&spec.name).display(),
